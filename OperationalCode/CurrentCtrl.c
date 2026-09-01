@@ -64,6 +64,27 @@ void CURRENT_CTRL_Init(MOTOR_t *motor_ptr, const float bw_red_coeff)
 };
 
 /**
+ * @brief Set d-axis PI output limit (RFO)
+ *
+ * Applies a ratio-based clamp to the d-axis PI controller output.
+ * Used during HFI to constrain Vd and prevent angle-error-induced
+ * fake Id from driving excessive d-axis voltage commands.
+ *
+ * @param motor_ptr Pointer to motor structure
+ * @param vd_lim_ratio Ratio of v_max.d to use as the d-axis clamp
+ */
+void CURRENT_CTRL_SetDAxisLimit(MOTOR_t *motor_ptr, const float vd_lim_ratio)
+{
+    CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
+    PARAMS_t *params_ptr = motor_ptr->params_ptr;
+
+    const float vd_lim = vd_lim_ratio * params_ptr->ctrl.curr.v_max.d;
+
+    ctrl_ptr->curr.pi_d.output_max = vd_lim;
+    ctrl_ptr->curr.pi_d.output_min = -vd_lim;
+};
+
+/**
  * @brief Reset current controller (RFO)
  *
  * Resets the Q and D axis PI controller states.

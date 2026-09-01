@@ -97,11 +97,56 @@ static inline bool phaseloss_fault_ISR1(MOTOR_t *motor_ptr)
     return (ret_val);
 }
 
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+/**
+ * @brief Rotor/stator flux over/under-voltage fault detection (ISR1)
+ *
+ * Computes the flux magnitude from the observer estimate and increments or
+ * decrements the debounce timer against the configured thresholds.
+ * Called from FAULT_PROTECT_RunISR1() only when flux_fault_enable is true
+ * (i.e. the observer has been seeded via OBS_Reset() and is producing a
+ * valid flux estimate).
+ *
+ * @param motor_ptr Pointer to the motor control structure
+ * @return true when the debounce timer has expired (fault latched), false otherwise
+ */
+static inline bool flux_fault_ISR1(MOTOR_t *motor_ptr)
+{
+    FAULTS_t    *faults_ptr = motor_ptr->faults_ptr;
+    CTRL_VARS_t *vars_ptr   = motor_ptr->vars_ptr;
+    PARAMS_t    *params_ptr = motor_ptr->params_ptr;
+
+#if defined(CTRL_METHOD_RFO)
+    // RFO: flux magnitude = sqrt(q^2 + d^2) in rotor frame
+    float la_est = sqrtf(POW_TWO(vars_ptr->la_qd_r_est.q) + POW_TWO(vars_ptr->la_qd_r_est.d));
+#elif defined(CTRL_METHOD_SFO)
+    // SFO: stator flux frame d-axis already equals flux magnitude
+    float la_est = vars_ptr->la_qd_s_est.d;
+#endif
+
+    if ((la_est > params_ptr->sys.faults.flux_max_thresh) || (la_est < params_ptr->sys.faults.flux_min_thresh))
+    {
+        DebounceFiltInc(&faults_ptr->vars.flux_fault_timer);
+    }
+    else
+    {
+        DebounceFiltDec(&faults_ptr->vars.flux_fault_timer);
+    }
+
+    return DebounceFiltIsSet(&faults_ptr->vars.flux_fault_timer);
+}
+#endif // CTRL_METHOD_RFO || CTRL_METHOD_SFO
+
 /**
  * @brief Initialize fault and protection system
  *
  * Configures fault detection parameters, I2T thermal protection, phase loss detection,
- * and fault reaction masks. Sets up which faults trigger which reactions (high-Z or motor short).
+ * stall detection (RFO), and fault reaction masks. Sets up which faults trigger which
+ * reactions (high-Z or motor short).
+ *
+ * Also validates the app-supplied stall detection and flux fault parameters. If
+ * left un-configured (zero/negative), the 'configured'/'flux_configured' guards
+ * are cleared so SM_RuntimeFaultEnDis() can never arm that feature.
  *
  * @param motor_ptr Pointer to motor structure
  */
@@ -120,11 +165,33 @@ void FAULT_PROTECT_Init(MOTOR_t *motor_ptr)
     faults_ptr->phase_loss.filter_coeff = params_ptr->sys.samp.ts1 / params_ptr->sys.faults.phase_loss.tau;
     StopWatchInit(&faults_ptr->phase_loss.timer, params_ptr->sys.faults.phase_loss.tau, params_ptr->sys.samp.ts1);
     faults_ptr->phase_loss.i_uvw_avg = UVW_Zero;
+#if defined(CTRL_METHOD_RFO)
+    //Stall detection
+    faults_ptr->stall_detection.enable =false;
+    faults_ptr->stall_detection.filt_coeff = params_ptr->sys.faults.stall_detection.filt*params_ptr->sys.samp.ts0;
+    faults_ptr->stall_detection.threshold_time_count =(uint32_t) (params_ptr->sys.faults.stall_detection.threshold_time*params_ptr->sys.samp.fs0);
+    // Guard: keep armable only if app-supplied params are valid (else always disabled)
+    faults_ptr->stall_detection.configured =
+        (params_ptr->sys.faults.stall_detection.stall_coefficient > 0.0f) &&
+        (params_ptr->sys.faults.stall_detection.stall_current    > 0.0f) &&
+        (params_ptr->sys.faults.stall_detection.filt             > 0.0f) &&
+        (params_ptr->sys.faults.stall_detection.threshold_time   > 0.0f);
+#endif
     // Faults:
     // Detection parameters:
     faults_ptr->vars.oc_thresh = params_ptr->sys.faults.oc_thresh * params_ptr->motor.i_cont;
     DebounceFiltInit(&faults_ptr->vars.vdc_ov_timer, params_ptr->sys.faults.vdc_time, params_ptr->sys.samp.ts1);
     DebounceFiltInit(&faults_ptr->vars.vdc_uv_timer, params_ptr->sys.faults.vdc_time, params_ptr->sys.samp.ts1);
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    DebounceFiltInit(&faults_ptr->vars.flux_fault_timer, params_ptr->sys.faults.flux_fault_time, params_ptr->sys.samp.ts1);
+    faults_ptr->flux_fault_enable = false; // armed by SM_RuntimeFaultEnDis() when observer is valid
+    // Guard: keep armable only if app-supplied thresholds are valid (else always disabled)
+    faults_ptr->flux_configured =
+        (params_ptr->sys.faults.flux_max_thresh > 0.0f) &&
+        (params_ptr->sys.faults.flux_min_thresh > 0.0f) &&
+        (params_ptr->sys.faults.flux_max_thresh > params_ptr->sys.faults.flux_min_thresh) &&
+        (params_ptr->sys.faults.flux_fault_time > 0.0f);
+#endif
     // Fault reaction bitmasks:
     // Apply defaults if not already configured (e.g. first init).
     // To override after init, use MOTOR_CTRL_SetFaultReactMask(), for example:
@@ -142,6 +209,14 @@ void FAULT_PROTECT_Init(MOTOR_t *motor_ptr)
         faults_ptr->react_mask[High_Z].sw.em_stop = 0b1;
         faults_ptr->react_mask[High_Z].sw.encoder = 0b1;
         faults_ptr->react_mask[High_Z].sw.phase_loss = 0b1;
+        faults_ptr->react_mask[High_Z].sw.offset_oor = 0b1;
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+		faults_ptr->react_mask[High_Z].sw.flux = 0b1;
+#endif
+#if defined(CTRL_METHOD_RFO)
+		faults_ptr->react_mask[High_Z].sw.stall_detection = 0b1;
+#endif
+        faults_ptr->react_mask[High_Z].sw.profiler = 0b1;
         faults_ptr->react_mask[High_Z].hw.cs_ocp = 0b111;
         faults_ptr->react_mask[High_Z].hw.cp = 0b1;
         faults_ptr->react_mask[High_Z].hw.dvdd_ocp = 0b1;
@@ -153,7 +228,6 @@ void FAULT_PROTECT_Init(MOTOR_t *motor_ptr)
         faults_ptr->react_mask[High_Z].hw.rlock = 0b1;
         faults_ptr->react_mask[High_Z].hw.wd = 0b1;
         faults_ptr->react_mask[High_Z].hw.otp = 0b1;
-
         faults_ptr->react_mask[Short_Motor] = (FAULT_FLAGS_t){0U};
         faults_ptr->react_mask[Short_Motor].sw.ov_vdc = 0b1;
         faults_ptr->react_mask[Short_Motor].sw.uv_vdc = 0b1;
@@ -210,14 +284,18 @@ void FAULT_PROTECT_Reset(MOTOR_t *motor_ptr)
  * @brief Run fault protection at fast rate (ISR0)
  *
  * Calculates motor current squared and applies thermal filtering for I2T protection.
- * Executed at the fast control loop rate.
+ * Also runs rotor stall detection (RFO). Executed at the fast control loop rate.
  *
  * @param motor_ptr Pointer to motor structure
  */
 RAMFUNC_BEGIN
 void FAULT_PROTECT_RunISR0(MOTOR_t *motor_ptr)
 {
-    CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
+#if defined(CTRL_METHOD_RFO)
+    FAULTS_t* faults_ptr = motor_ptr->faults_ptr;
+#endif
+    CTRL_VARS_t* vars_ptr = motor_ptr->vars_ptr;
+
 #if defined(CTRL_METHOD_TBC)
     PARAMS_t *params_ptr = motor_ptr->params_ptr;
 #endif
@@ -237,6 +315,12 @@ void FAULT_PROTECT_RunISR0(MOTOR_t *motor_ptr)
     }
 #endif
     protect_ptr->motor.i2t.i_sq_filt += (vars_ptr->i_s_fb_sq - protect_ptr->motor.i2t.i_sq_filt) * protect_ptr->motor.i2t.filt_coeff;
+
+#if defined(CTRL_METHOD_RFO)
+    // Rotor stall detection
+    faults_ptr->flags.sw.stall_detection = FAULT_PROTECT_StallDetection_RunISR0(motor_ptr);
+#endif
+
 }
 RAMFUNC_END
 
@@ -312,9 +396,33 @@ void FAULT_PROTECT_RunISR1(MOTOR_t *motor_ptr)
         faults_ptr->flags.sw.phase_loss = phaseloss_fault_ISR1(motor_ptr);
     }
 
-    // Fault Latching ...........................................................................................
-    faults_ptr->flags_latched.all |= faults_ptr->flags.all;
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    // Rotor/stator flux over/under fault.
+    // Gated by flux_fault_enable which is set by SM_RuntimeFaultEnDis() only
+    // after OBS_Reset() � ensures la_qd_r_est is valid before detection runs.
+    if (faults_ptr->flux_fault_enable)
+    {
+        faults_ptr->flags.sw.flux = flux_fault_ISR1(motor_ptr);
+    }
+    else
+    {
+        // Decay debounce when detection is disabled to prevent stale count carry-over
+        DebounceFiltDec(&faults_ptr->vars.flux_fault_timer);
+    }
+#endif
+    // Offset voltage fault
+    if (true == motor_ptr->vars_ptr->curr_off_check_enable)
+    {
+        if (motor_ptr->vars_ptr->curr_off_fault != 0)
+        {
+            motor_ptr->faults_ptr->flags.sw.offset_oor = 1U;
+            motor_ptr->sm_ptr->vars.init.offset_null_done = false;
+        }
+        motor_ptr->vars_ptr->curr_off_check_enable = false;
+    }
 
+    // Fault Latching ...........................................................................................
+    faults_ptr->flags_latched.all |= (faults_ptr->flags.all &(faults_ptr->react_mask[High_Z].all | faults_ptr->react_mask[Short_Motor].all));
     // Fault Reactions ..........................................................................................
     if (faults_ptr->flags_latched.all & faults_ptr->react_mask[Short_Motor].all)
     {

@@ -192,6 +192,7 @@ void SENSOR_IFACE_Reset(MOTOR_t *motor_ptr)
     sensor_iface_ptr->v_dc.filt = 0.0f;
     sensor_iface_ptr->temp_ps.filt = 0.0f;
     sensor_iface_ptr->pot.filt = 0.0f;
+    sensor_iface_ptr->phase_voltages_measured_prev = true;
 }
 
 /**
@@ -334,7 +335,6 @@ void SENSOR_IFACE_RunISR0(MOTOR_t *motor_ptr)
 #endif
 
 #if !defined(MOTOR_CTRL_DISABLE_ADDON_FEATURES)
-    static bool phase_voltages_measured_prev = true;
     bool phase_voltages_measured = hw_fcn.ArePhaseVoltagesMeasured(motor_ptr->motor_instance);
     if (phase_voltages_measured)
     {
@@ -360,14 +360,14 @@ void SENSOR_IFACE_RunISR0(MOTOR_t *motor_ptr)
         vars_ptr->v_uvw_n_fb.w = vars_ptr->v_uvw_z_fb.w - vars_ptr->v_nz_fb;
         ClarkeTransform(&vars_ptr->v_uvw_n_fb, &vars_ptr->v_ab_fb);
     }
-    else if (FALL_EDGE(phase_voltages_measured_prev, phase_voltages_measured))
+    else if (FALL_EDGE(sensor_iface_ptr->phase_voltages_measured_prev, phase_voltages_measured))
     {
         vars_ptr->v_uvw_z_fb = UVW_Zero;
         vars_ptr->v_nz_fb = 0.0f;
         vars_ptr->v_uvw_n_fb = UVW_Zero;
         vars_ptr->v_ab_fb = AB_Zero;
     }
-    phase_voltages_measured_prev = phase_voltages_measured;
+    sensor_iface_ptr->phase_voltages_measured_prev = phase_voltages_measured;
 #endif
 
 #if defined(PC_TEST)
@@ -453,12 +453,16 @@ void SENSOR_IFACE_RunISR1(MOTOR_t *motor_ptr)
     case Speed_Mode_FOC_Sensorless_HighFreq_Startup:
     case Speed_Mode_FOC_Sensorless_Volt_Startup:
 #endif
+#if defined(CTRL_METHOD_RFO)
+    case Vq_Mode_FOC_Sensorless_Volt_Startup:
+#endif
 #if defined(CTRL_METHOD_TBC)
     case Speed_Mode_Block_Comm_Hall:
 #elif defined(CTRL_METHOD_RFO)
     case Speed_Mode_FOC_Encoder_Align_Startup:
     case Speed_Mode_FOC_Hall:
     case Curr_Mode_Open_Loop:
+    case Speed_Mode_FOC_Sensorless_Align_Curr_Startup:
 #endif
         vars_ptr->w_cmd_ext.mech = vars_ptr->cmd_final * vars_ptr->dir * params_ptr->sys.cmd.w_max.mech;
         vars_ptr->w_cmd_ext.elec = MECH_TO_ELEC(vars_ptr->w_cmd_ext.mech, params_ptr->motor.P);

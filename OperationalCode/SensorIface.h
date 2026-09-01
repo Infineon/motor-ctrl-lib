@@ -101,6 +101,7 @@ typedef struct
     ANALOG_SENSOR_t temp_ps;     /**< Power-stage temperature sensor */
     ANALOG_SENSOR_t pot;         /**< Potentiometer (analog speed/torque command) */
     DIGITAL_INPUT_t digital;     /**< Digital input signals (direction, brake, fault) */
+    bool phase_voltages_measured_prev; /**< Previous cycle's phase-voltage-measurement flag, used for FALL_EDGE detection to clear v_uvw_z_fb / v_ab_fb when phase-voltage sensing is disabled. Per-motor so the edge detection is not shared between motor instances. */
 } SENSOR_IFACE_t;
 
 extern SENSOR_IFACE_t sensor_iface[MOTOR_CTRL_NO_OF_MOTOR];

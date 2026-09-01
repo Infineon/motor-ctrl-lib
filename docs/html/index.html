@@ -135,7 +135,7 @@ Overview</h2>
 <h2><a class="anchor" id="autotoc_md2"></a>
 Details</h2>
 <ul>
-<li>Motor control library supports 28 different permutations of the control type, control entity, feedback type, and startup method as shown in the table above.</li>
+<li>Motor control library supports different permutations of the control type, control entity, feedback type, and startup method as shown in the table above.</li>
 <li>In addition, both three-shunt and single-shunt configurations are supported, which results in more flexibility in supporting various applications.</li>
 <li>Note that the user will have flexibility to include or bypass the current loop when using <em>TBC in BC</em> mode.</li>
 <li>Bypassing the current loop can address low-cost BLDC applications with no shunts or ADCs.</li>
@@ -193,6 +193,10 @@ Details</h2>
 <td style="border: 1px solid black; padding: 8px;">TBC in BC </td><td style="border: 1px solid black; padding: 8px;">Speed </td><td style="border: 1px solid black; padding: 8px;">Hall Sensor </td><td style="border: 1px solid black; padding: 8px;">N.A  </td></tr>
 <tr>
 <td style="border: 1px solid black; padding: 8px;">TBC in TC </td><td style="border: 1px solid black; padding: 8px;">Speed </td><td style="border: 1px solid black; padding: 8px;">Hall Sensor </td><td style="border: 1px solid black; padding: 8px;">N.A  </td></tr>
+<tr>
+<td style="border: 1px solid black; padding: 8px;">FOC in RFO </td><td style="border: 1px solid black; padding: 8px;">Voltage </td><td style="border: 1px solid black; padding: 8px;">Sensorless </td><td style="border: 1px solid black; padding: 8px;">Open-Loop Volt/Hz  </td></tr>
+<tr>
+<td style="border: 1px solid black; padding: 8px;">FOC in RFO </td><td style="border: 1px solid black; padding: 8px;">Speed </td><td style="border: 1px solid black; padding: 8px;">Sensorless </td><td style="border: 1px solid black; padding: 8px;">Alignment and current  </td></tr>
 </table>
 <p >Three major control types are selectable as <span style="color:bk">build configurations</span> (via Make variables CTRL_METHOD_RFO, CTRL_METHOD_SFO &amp; CTRL_METHOD_TBC ).</p>
 <h2><a class="anchor" id="autotoc_md3"></a>

@@ -103,9 +103,14 @@ static void CommonISR1(MOTOR_t *motor_ptr)
  * @brief Enable or disable runtime fault protection response
  *
  * Globally enable or disable the runtime fault-reaction path. In Profiler_Mode
- * (RFO/SFO) phase-loss detection is always disabled regardless of the 'en'
- * argument. For all other modes, enables or disables phase-loss detection
- * and resets its debounce timer on enable.
+ * (RFO/SFO) phase-loss, flux, and stall detection (RFO) are always disabled
+ * regardless of the 'en' argument. For all other modes, enables or disables
+ * phase-loss detection (resetting its debounce timer on enable) and, for
+ * RFO, arms/disarms stall detection - resetting its filters/counters via
+ * FAULT_PROTECT_StallDetectionReset() on every arming.
+ *
+ * Flux fault and stall detection are also gated by 'flux_configured'/'configured'
+ * (set in FAULT_PROTECT_Init()): un-configured features are never armed here.
  *
  * @param motor_ptr  Pointer to motor structure
  * @param en         En to arm fault detection, Dis to disarm
@@ -113,22 +118,60 @@ static void CommonISR1(MOTOR_t *motor_ptr)
 void SM_RuntimeFaultEnDis(MOTOR_t *motor_ptr, EN_DIS_t en)
 {
     FAULTS_t *faults_ptr = motor_ptr->faults_ptr;
-
+    bool was_enabled;
+     
 #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
     PARAMS_t *params_ptr = motor_ptr->params_ptr;
     if (Mode(params_ptr, Profiler_Mode))
     {
         faults_ptr->phase_loss.enable = Dis;
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+        faults_ptr->flux_fault_enable = false; // flux estimate not reliable during profiling
+#endif
+#if defined(CTRL_METHOD_RFO)
+        faults_ptr->stall_detection.enable = Dis;
+#endif
     }
     else
 #endif
     {
+        was_enabled =faults_ptr->phase_loss.enable;
         faults_ptr->phase_loss.enable = (en == En);
-
-        if (faults_ptr->phase_loss.enable == true)
+ 
+        if ((faults_ptr->phase_loss.enable == true)&& !was_enabled)
         {
             StopWatchReset(&faults_ptr->phase_loss.timer);
         }
+
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+		// Arm flux fault only when the observer has valid estimates.
+		// Sensorless: obs_ptr->active is set explicitly in SpeedOLToCLEntry (not in
+		// OBS_Reset, which is also called in non-CL contexts like init/alignment).
+		// Sensored: no sensorless startup, so always considered ready.
+        const bool obs_ready = motor_ptr->obs_ptr->active || (params_ptr->sys.fb.mode != Sensorless);
+        // Gated by flux_configured (see FAULT_PROTECT_Init)
+        faults_ptr->flux_fault_enable = (en == En) && obs_ready && faults_ptr->flux_configured;
+        if (en == En)
+        {
+            // Reset debounce on every arming: OBS_Reset() zeroes the flux estimate, so
+			// counts from a previous low-flux period must not carry into the next CL phase.
+            DebounceFiltReset(&faults_ptr->vars.flux_fault_timer);
+        }
+#endif
+#if defined(CTRL_METHOD_RFO)
+       was_enabled =faults_ptr->stall_detection.enable; 
+       // Gated by configured (see FAULT_PROTECT_Init)
+       faults_ptr->stall_detection.enable = (en == En) && faults_ptr->stall_detection.configured;
+       if ((faults_ptr->stall_detection.enable)&& !was_enabled)
+       {
+           // Reset filters/counters on every arming so stale state from a
+           // previous arm period (e.g. braking current during Brake_Boot,
+           // or a stall_time_counter left near threshold) cannot cause an
+           // immediate spurious stall trip right after re-arming, before
+           // the observer has even started producing estimates.
+           FAULT_PROTECT_StallDetectionReset(motor_ptr);
+       }
+#endif
     }
 }
 #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
@@ -315,6 +358,7 @@ void STATE_MACHINE_ResetVariable(MOTOR_t *motor_ptr)
 #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO) || defined(CTRL_METHOD_TBC)
     PARAMS_t *params_ptr = motor_ptr->params_ptr;
 #endif
+    CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
     ELEC_t w0 = Elec_Zero;
 
     CTRL_FILTS_Reset(motor_ptr);
@@ -335,6 +379,7 @@ void STATE_MACHINE_ResetVariable(MOTOR_t *motor_ptr)
     }
     SIX_PULSE_INJ_Reset(motor_ptr);
     TRQ_Reset(motor_ptr);
+    POW_Reset(motor_ptr);
     HIGH_FREQ_INJ_Reset(motor_ptr, Elec_Zero, motor_ptr->ctrl_ptr->six_pulse_inj.th_r_est);
 #endif
 #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_TBC)
@@ -374,6 +419,19 @@ void STATE_MACHINE_ResetVariable(MOTOR_t *motor_ptr)
     TRAP_COMM_Reset(motor_ptr);
     vars_ptr->v_s_cmd.rad = 0.0f;
 #endif
+
+    if (params_ptr->sys.analog.shunt.single_shunt.type  == Low_Noise_Phase_shift_PWM) 
+    {
+		ctrl_ptr->volt_mod.svm.low_noise_pwm = true;
+	}
+    else 
+	{
+		ctrl_ptr->volt_mod.svm.low_noise_pwm = false;
+    }
+    ctrl_ptr->volt_mod.svm.five_segment = false;
+
+   vars_ptr->curr_off_check_enable = false;
+   vars_ptr->curr_off_fault = 0;
 }
 /**
  * @brief Cycle bootstrap charge through all three gate-driver phases
@@ -461,7 +519,20 @@ static void InitEntry(MOTOR_t *motor_ptr)
     StopWatchInit(&sm_ptr->vars.init.timer, params_ptr->sys.analog.offset_null_time, params_ptr->sys.samp.ts0);
     sm_ptr->vars.speed_reset_required = false;
     sm_ptr->vars.init.offset_null_done = false;
+    motor_ptr->obs_ptr->active = false;
     SM_RuntimeFaultEnDis(motor_ptr, Dis);
+    #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    if (Mode(params_ptr, Profiler_Mode) &&
+        sm_ptr->current != Prof_Rot_Lock &&
+        sm_ptr->current != Prof_R &&
+        sm_ptr->current != Prof_Ld &&
+        sm_ptr->current != Prof_Lq &&
+        sm_ptr->current != Prof_Finished &&
+        motor_ptr->profiler_ptr->out_saved.r != 0.0f)
+    {
+        PROFILER_RestoreParams(motor_ptr);
+    }
+   #endif
 }
 
 /**
@@ -484,6 +555,7 @@ static void InitISR0(MOTOR_t *motor_ptr)
         {
             // Nulling complete: release the CommonISR0 gate on fault protection
             sm_ptr->vars.init.offset_null_done = true;
+            motor_ptr->vars_ptr->curr_off_check_enable = true;
         }
         else
         {
@@ -520,6 +592,7 @@ static void BrakeBootEntry(MOTOR_t *motor_ptr)
     vars_ptr->d_uvw_cmd = UVW_Zero;
     vars_ptr->d_uvw_cmd_fall = vars_ptr->d_uvw_cmd;
     vars_ptr->w_cmd_int.elec = 0.0f;
+    motor_ptr->obs_ptr->active = false;
 #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_TBC)
     vars_ptr->i_cmd_int = 0.0f;
 #elif defined(CTRL_METHOD_SFO)
@@ -643,6 +716,7 @@ static void VoltOLEntry(MOTOR_t *motor_ptr)
     CTRL_ResetWcmdInt(motor_ptr, params_ptr->ctrl.volt.w_thresh);
     vars_ptr->v_qd_r_cmd.d = 0.0f;
     VOLT_CTRL_Reset(motor_ptr);
+    POW_Reset(motor_ptr); // bumpless power estimate start (Volt_OL is an open-loop entry point)
     hw_fcn.EnterCriticalSection(); // --------------------
     if ((params_ptr->sys.analog.shunt.type == Single_Shunt) && (params_ptr->sys.analog.shunt.single_shunt.type == Hyb_Mod))
     {
@@ -716,6 +790,7 @@ static void VoltOLISR1(MOTOR_t *motor_ptr)
     // maintain sufficient flux at very low speeds
     vars_ptr->v_qd_r_cmd.q = MAX(params_ptr->ctrl.volt.v_min + ABS(vars_ptr->w_cmd_int.elec) * params_ptr->ctrl.volt.v_to_f_ratio, 0.0f) * vars_ptr->dir;
     CTRL_FILTS_RunAllISR1(motor_ptr);
+    POW_RunObsISR1(motor_ptr);
 }
 
 /**
@@ -772,7 +847,9 @@ static void SpeedCLEntry(MOTOR_t *motor_ptr)
         TRAP_COMM_Reset(motor_ptr);
     }
 #endif
-    SM_RuntimeFaultEnDis(motor_ptr, En);
+
+       SM_RuntimeFaultEnDis(motor_ptr, En);
+
 }
 
 #if defined(CTRL_METHOD_SFO)
@@ -892,9 +969,26 @@ static void SpeedCLISR1(MOTOR_t *motor_ptr)
 #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO) || defined(CTRL_METHOD_TBC)
     PROTECT_t *protect_ptr = motor_ptr->protect_ptr;
 #endif
-
     // Step 1: rate-limit and advance the closed-loop speed reference
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    STATE_MACHINE_t *sm_ptr = motor_ptr->sm_ptr;
+    {
+        float rate_lim = (motor_ptr->profiler_ptr->ramp_down_status == Task_Started) ?
+                         params_ptr->profiler.rate_lim_ramp_down :
+                         params_ptr->sys.rate_lim.w_cmd.elec;
+    if (!sm_ptr->vars.high_freq.used)
+    {   
+       CTRL_UpdateWcmdIntISR1(motor_ptr, vars_ptr->w_cmd_ext, rate_lim);
+    }
+    else 
+    {
+       CTRL_UpdateWcmdIntISR1(motor_ptr, vars_ptr->w_cmd_ext, params_ptr->sys.rate_lim.w_hfi_cmd.elec);
+    }
+    }
+#else
     CTRL_UpdateWcmdIntISR1(motor_ptr, vars_ptr->w_cmd_ext, params_ptr->sys.rate_lim.w_cmd.elec);
+#endif
+
     CTRL_FILTS_RunAllISR1(motor_ptr);
     // Step 2: run speed PI -> produces i_cmd_spd / T_cmd_spd
     SPEED_CTRL_RunISR1(motor_ptr);
@@ -914,6 +1008,7 @@ static void SpeedCLISR1(MOTOR_t *motor_ptr)
     vars_ptr->i_cmd_prot = (params_ptr->ctrl.curr.bypass == false) ? SAT(-protect_ptr->motor.i2t.i_limit, protect_ptr->motor.i2t.i_limit, vars_ptr->i_cmd_spd) : vars_ptr->i_cmd_spd;
     vars_ptr->i_cmd_int = RateLimit(params_ptr->sys.rate_lim.i_cmd * params_ptr->sys.samp.ts1, vars_ptr->i_cmd_prot, vars_ptr->i_cmd_int);
 #endif
+    POW_RunObsISR1(motor_ptr);
 }
 
 #if defined(CTRL_METHOD_RFO)
@@ -1033,6 +1128,7 @@ static void PositionCLISR1(MOTOR_t *motor_ptr)
     vars_ptr->i_cmd_int = RateLimit(params_ptr->sys.rate_lim.i_cmd * params_ptr->sys.samp.ts1, vars_ptr->i_cmd_prot, vars_ptr->i_cmd_int);
     PHASE_ADV_RunISR1(motor_ptr);
     FLUX_WEAKEN_RunISR1(motor_ptr);
+    POW_RunObsISR1(motor_ptr);
 }
 
 /**
@@ -1234,6 +1330,7 @@ static void FaultEntry(MOTOR_t *motor_ptr)
 #if defined(CTRL_METHOD_TBC)
     CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
 #endif
+    motor_ptr->obs_ptr->active = false;
     UVW_t d_uvw_cmd = UVW_Zero;
     if (faults_ptr->reaction == Short_Motor)
     {
@@ -1274,6 +1371,16 @@ static void FaultEntry(MOTOR_t *motor_ptr)
     CTRL_FILTS_Reset(motor_ptr);
     vars_ptr->d_uvw_cmd = d_uvw_cmd;
     vars_ptr->d_uvw_cmd_fall = vars_ptr->d_uvw_cmd;
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    if (Mode(params_ptr, Profiler_Mode) &&
+        sm_ptr->current != Prof_Rot_Lock &&
+        sm_ptr->current != Prof_R &&
+        sm_ptr->current != Prof_Ld &&
+        motor_ptr->profiler_ptr->out_saved.r != 0.0f)
+    {
+        PROFILER_RestoreParams(motor_ptr);
+    }
+#endif
     sm_ptr->current = sm_ptr->next; // must be in critical section
     SM_RuntimeFaultEnDis(motor_ptr, Dis);
     hw_fcn.ExitCriticalSection(); // --------------------
@@ -1456,6 +1563,7 @@ static void AlignExit(MOTOR_t *motor_ptr)
 #elif defined(CTRL_METHOD_SFO)
     FLUX_CTRL_Reset(motor_ptr);
     TRQ_Reset(motor_ptr);
+    POW_Reset(motor_ptr);
     DELTA_CTRL_Reset(motor_ptr);
 #endif
     if (params_ptr->sys.fb.mode == Sensorless)
@@ -1518,6 +1626,7 @@ static void SixPulseExit(MOTOR_t *motor_ptr)
 #elif defined(CTRL_METHOD_SFO)
     FLUX_CTRL_Reset(motor_ptr);
     TRQ_Reset(motor_ptr);
+    POW_Reset(motor_ptr);
     DELTA_CTRL_Reset(motor_ptr);
 #endif
 
@@ -1548,12 +1657,34 @@ static void HighFreqEntry(MOTOR_t *motor_ptr)
     CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
     PARAMS_t *params_ptr = motor_ptr->params_ptr;
     CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
+    ELEC_t th0_corrected =ctrl_ptr->six_pulse_inj.th_r_est;
+    if(params_ptr->ctrl.high_freq_inj.type ==Square_Wave)
+    {
+      if(vars_ptr->w_cmd_ext.elec<0)
+      {
+        th0_corrected.elec = Wrap2Pi(ctrl_ptr->six_pulse_inj.th_r_est.elec + params_ptr->ctrl.high_freq_inj.saliency_th_offset);
+      }
+      else 
+      {
+        th0_corrected.elec = Wrap2Pi(ctrl_ptr->six_pulse_inj.th_r_est.elec - params_ptr->ctrl.high_freq_inj.saliency_th_offset);
+      }
+    }
+    HIGH_FREQ_INJ_Reset(motor_ptr, Elec_Zero, th0_corrected);
 
-    HIGH_FREQ_INJ_Reset(motor_ptr, Elec_Zero, ctrl_ptr->six_pulse_inj.th_r_est);
     StopWatchInit(&sm_ptr->vars.high_freq.timer, params_ptr->ctrl.high_freq_inj.lock_time, params_ptr->sys.samp.ts1);
     sm_ptr->vars.high_freq.used = true;
     vars_ptr->v_ab_cmd = AB_Zero;
-    SM_RuntimeFaultEnDis(motor_ptr, En);
+
+    /* Backward compatibility: if the dedicated HFI speed-command ramp rate is
+     * unset (legacy ParamConfig that does not assign w_hfi_cmd), fall back to
+     * the normal w_cmd rate so ramping is not frozen while HFI is active. */
+    if (params_ptr->sys.rate_lim.w_hfi_cmd.elec == 0.0f)
+    {
+        params_ptr->sys.rate_lim.w_hfi_cmd.elec = params_ptr->sys.rate_lim.w_cmd.elec;
+    }
+
+    SM_RuntimeFaultEnDis(motor_ptr, Dis);
+
 }
 
 /**
@@ -1596,6 +1727,7 @@ static void HighFreqExit(MOTOR_t *motor_ptr)
 #endif
 #if defined(CTRL_METHOD_RFO)
     CURRENT_CTRL_Init(motor_ptr, params_ptr->ctrl.high_freq_inj.bw_red_coeff);
+    CURRENT_CTRL_SetDAxisLimit(motor_ptr,params_ptr->ctrl.high_freq_inj.vd_lim_ratio);
     CURRENT_CTRL_Reset(motor_ptr);
 #elif defined(CTRL_METHOD_SFO)
     FLUX_CTRL_Init(motor_ptr, params_ptr->ctrl.high_freq_inj.bw_red_coeff);
@@ -1603,6 +1735,218 @@ static void HighFreqExit(MOTOR_t *motor_ptr)
 #endif
 }
 
+/* ============================================================================
+ * Vq_Mode: Vq_OL_To_CL and Vq_CL states (RFO only)
+ * ============================================================================
+ * Entry  : reset observer at current speed, arm obs.lock_time timer.
+ * ISR0   : run observer (FeedbackISR0Wrap), then VOLT_CTRL (angle integrator
+ *           + inv-Park) + TRQ_RunObsISR0 + VOLT_MOD.  V/Hz still drives angle
+ *           while the observer converges.
+ * ISR1   : same V/Hz law as VoltOLISR1; updates slow filters + timer.
+ * Exit   : seeds vq_cmd_ext for bumpless handoff into Vq_CL.
+ * ========================================================================== */
+#if defined(CTRL_METHOD_RFO)
+static void VqOLToCLEntry(MOTOR_t *motor_ptr)
+{
+    STATE_MACHINE_t *sm_ptr     = motor_ptr->sm_ptr;
+    CTRL_VARS_t     *vars_ptr   = motor_ptr->vars_ptr;
+    PARAMS_t        *params_ptr = motor_ptr->params_ptr;
+
+    /* Params NOT mutated. VqOLToCLISR1 uses the identical V/Hz formula as
+     * VoltOLISR1 with unchanged params, so v_qd_r_cmd.q is continuous across
+     * the Volt_OL -> Vq_OL_To_CL boundary. */
+    AB_t   la_ab_lead = AB_Zero;
+    ELEC_t w0         = (ELEC_t){params_ptr->obs.w_thresh.elec * vars_ptr->dir};
+    /* Seed observer with V/Hz integrator angle for fast convergence. */
+    ELEC_t th0        = (ELEC_t){vars_ptr->th_r_cmd.elec};
+    OBS_Reset(motor_ptr, &la_ab_lead, &w0, &th0);
+    TRQ_Reset(motor_ptr);
+    POW_Reset(motor_ptr);
+    StopWatchInit(&sm_ptr->vars.speed_ol_to_cl.timer, params_ptr->obs.lock_time, params_ptr->sys.samp.ts1);
+    SM_RuntimeFaultEnDis(motor_ptr, En);
+}
+
+RAMFUNC_BEGIN
+static void VqOLToCLISR0(MOTOR_t *motor_ptr)
+{
+    CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
+
+    /* Run feedback then Park-transform current to observer frame so the torque
+     * observer learns correctly while V/Hz drive continues unchanged. */
+    FeedbackISR0Wrap[motor_ptr->motor_instance](motor_ptr);
+
+    ELEC_t th_r_trq = {vars_ptr->th_r_est.elec};
+    PARK_t park_r_trq;
+    ParkInit(th_r_trq.elec, &park_r_trq);
+    ParkTransform(&vars_ptr->i_ab_fb, &park_r_trq, &vars_ptr->i_qd_r_fb);
+
+    /* Same V/Hz drive as Volt_OL: th_r_cmd integrator + inv-Park. */
+    VOLT_CTRL_RunISR0(motor_ptr);
+
+    TRQ_RunObsISR0(motor_ptr);
+    VOLT_MOD_RunISR0(motor_ptr);
+}
+RAMFUNC_END
+
+static void VqOLToCLISR1(MOTOR_t *motor_ptr)
+{
+    CTRL_VARS_t     *vars_ptr   = motor_ptr->vars_ptr;
+    PARAMS_t        *params_ptr = motor_ptr->params_ptr;
+    STATE_MACHINE_t *sm_ptr     = motor_ptr->sm_ptr;
+
+    CTRL_UpdateWcmdIntISR1(motor_ptr, vars_ptr->w_cmd_ext, params_ptr->sys.rate_lim.w_ol_cmd.elec);
+    /* Identical V/Hz formula to VoltOLISR1 with unchanged params.
+     * Vq is continuous across Volt_OL -> Vq_OL_To_CL. */
+    vars_ptr->v_qd_r_cmd.q = MAX(params_ptr->ctrl.volt.v_min + ABS(vars_ptr->w_cmd_int.elec) * params_ptr->ctrl.volt.v_to_f_ratio, 0.0f) * vars_ptr->dir;
+    vars_ptr->v_qd_r_cmd.d = 0.0f;
+    CTRL_FILTS_RunAllISR1(motor_ptr);
+    StopWatchRun(&sm_ptr->vars.speed_ol_to_cl.timer);
+    POW_RunObsISR1(motor_ptr);
+}
+
+static void VqOLToCLExit(MOTOR_t *motor_ptr)
+{
+    CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
+    /* Bumpless seed for Vq_CL: capture Vq magnitude the V/Hz law was producing.
+     * VqCLISR1 applies vars->vq_cmd_ext * dir. The BSP hook reads this on the
+     * first Vq_CL ISR to compute the pot-mapping offset (no voltage step). */
+    vars_ptr->vq_cmd_ext = ABS(vars_ptr->v_qd_r_cmd.q);
+}
+
+/* ============================================================================
+ * Vq_Mode: Vq_CL state -- direct Vq from pot (open-loop q), Id PI (closed-loop d)
+ * ============================================================================
+ * Entry  : init Id PI (bumpless: integrator seeded so Vd starts at 0).
+ * Exit   : reset Id PI for clean re-entry.
+ * ISR0   : observer  ParkTransform (fresh Id/Iq)  Id PI  v_qd_r_cmd.d
+ *           ParkTransformInv  TRQ obs  SVPWM.
+ *          (Mirrors CurrentCLISR0 pattern: PI runs between ParkTransform and Inv.)
+ * ISR1   : lib owns slew; computes vq_target from pot, clamps to [0, vq_max_eff],
+ * ========================================================================== */
+
+static PI_t vq_cl_id_pi;   /* Id PI state (file-static, persists across ISR calls) */
+static void VqCLEntry(MOTOR_t *motor_ptr)
+{
+    CTRL_VARS_t *vars_ptr   = motor_ptr->vars_ptr;
+    PARAMS_t    *params_ptr = motor_ptr->params_ptr;
+
+    /* Tune Id PI using identical params as CURRENT_CTRL_Init (RFO d-axis PI):
+     *   kp.d = ctrl.curr.bw * motor.ld  (from ParamsDefault.c, pole-zero cancellation)
+     *   ki.d = ctrl.curr.bw * motor.r   (ts0 scaling applied here, matches lib pattern)
+     *   limits: +/-ctrl.curr.v_max.d = LINE_TO_PHASE(vdc_nom) = Vdc/sqrt(3) */
+    PI_UpdateParams(&vq_cl_id_pi,
+                    params_ptr->ctrl.curr.kp.d,
+                    params_ptr->ctrl.curr.ki.d * params_ptr->sys.samp.ts0,
+                    -params_ptr->ctrl.curr.v_max.d, params_ptr->ctrl.curr.v_max.d);
+
+    /* Seed Id PI for immediate proportional correction of existing Id_fb.
+     * No cross-coupling ff_d (removed to preserve Vq headroom in Vq mode). */
+    float vd_seed = params_ptr->ctrl.curr.kp.d * (-vars_ptr->i_qd_r_fb.d);
+    vd_seed = SAT(-params_ptr->ctrl.curr.v_max.d, params_ptr->ctrl.curr.v_max.d, vd_seed);
+    PI_IntegBackCalc(&vq_cl_id_pi, vd_seed, -vars_ptr->i_qd_r_fb.d, 0.0f);
+
+    /* Clear current references. Disable FW at entry: user may switch to Vq mode
+     * at runtime (after InitAutoCalc), so we enforce FW=Dis here unconditionally.
+     * Set i_qd_r_ref.d=0 so FW (if re-enabled via Motor Suite) bases id_fw on 0. */
+    params_ptr->ctrl.flux_weaken.en = Dis;
+    vars_ptr->i_qd_r_ref.d = 0.0f;
+    vars_ptr->i_qd_r_cmd.q = 0.0f;
+    vars_ptr->i_qd_r_cmd.d = 0.0f;
+
+    /* Vq_OL_To_CL seeds vq_cmd_ext before entry; use it directly. */
+    if (vars_ptr->vq_cmd_ext < 0.1f)
+    {
+        vars_ptr->vq_cmd_ext = ABS(vars_ptr->v_qd_r_cmd.q);
+    }
+
+    SM_RuntimeFaultEnDis(motor_ptr, En);
+}
+
+static void VqCLExit(MOTOR_t *motor_ptr)
+{
+    (void)motor_ptr;
+    PI_Reset(&vq_cl_id_pi);
+}
+
+RAMFUNC_BEGIN
+static void VqCLISR0(MOTOR_t *motor_ptr)
+{
+    CTRL_VARS_t *vars_ptr   = motor_ptr->vars_ptr;
+    PARAMS_t    *params_ptr = motor_ptr->params_ptr;
+    FeedbackISR0Wrap[motor_ptr->motor_instance](motor_ptr);
+    vars_ptr->w_final.elec    = vars_ptr->w_est.elec;
+    vars_ptr->th_r_final.elec = vars_ptr->th_r_est.elec;
+
+    /* Step 2: Park transform -- gives fresh Id/Iq feedback this cycle. */
+    ParkInit(vars_ptr->th_r_final.elec, &vars_ptr->park_r);
+    ParkTransform(&vars_ptr->i_ab_fb, &vars_ptr->park_r, &vars_ptr->i_qd_r_fb);
+
+    /* Flux estimates (same as CURRENT_CTRL_RunISR0). */
+    vars_ptr->la_qd_r_est.q = params_ptr->motor.lq * vars_ptr->i_qd_r_fb.q;
+    vars_ptr->la_qd_r_est.d = params_ptr->motor.ld * vars_ptr->i_qd_r_fb.d + params_ptr->motor.lam;
+
+    /* Step 3: Id PI - regulates Id -> 0. No cross-coupling ff in Vq mode:
+     * ff_d=-w*Lq*Iq can reach large values, stealing Vq headroom via the
+     * circular voltage limit. Id PI integrator is sufficient for regulation. */
+    PI_Run(&vq_cl_id_pi, vars_ptr->i_qd_r_cmd.d, vars_ptr->i_qd_r_fb.d, 0.0f);
+    vars_ptr->v_qd_r_cmd.d = vq_cl_id_pi.output;
+
+    /* Step 3b: Active Vq damping -- proportional Iq feedback provides the
+     * q-axis damping the PLL observer needs (equivalent to Iq PI kp term in
+     * Speed mode). Keeps full observer BW without divergence. */
+    vars_ptr->v_qd_r_cmd.q = vars_ptr->vq_cmd_ext * vars_ptr->dir
+                            - params_ptr->sys.cmd.vq_damp * vars_ptr->i_qd_r_fb.q;
+    vars_ptr->v_qd_r_cmd.d = vq_cl_id_pi.output;
+
+    /* Step 4: inverse Park -- applies (v_qd_r_cmd.q from ISR1, .d from Id PI above). */
+    ParkTransformInv(&vars_ptr->v_qd_r_cmd, &vars_ptr->park_r, &vars_ptr->v_ab_cmd);
+    vars_ptr->v_ab_cmd_tot = vars_ptr->v_ab_cmd;
+
+    TRQ_RunObsISR0(motor_ptr);
+    VOLT_MOD_RunISR0(motor_ptr);
+}
+RAMFUNC_END
+
+static void VqCLISR1(MOTOR_t *motor_ptr)
+{
+    CTRL_VARS_t *vars_ptr   = motor_ptr->vars_ptr;
+    PARAMS_t    *params_ptr = motor_ptr->params_ptr;
+
+    /* Track w_est so state-exit (dropout) detection works on real speed, not pot. */
+    vars_ptr->w_cmd_ext.elec = vars_ptr->w_est.elec;
+    CTRL_UpdateWcmdIntISR1(motor_ptr, vars_ptr->w_cmd_ext, params_ptr->sys.rate_lim.w_cmd.elec);
+
+    /* Compute Vq target: pot [0,1] maps linearly to [0, vq_max_eff].
+     * Dropout relies on the state machine (w_cmd_int_below_thresh_low). */
+    float cmd_final  = motor_ptr->vars_ptr->cmd_final;
+    float vq_target  = ABS(cmd_final) * params_ptr->sys.cmd.vq_max;
+    float vq_max_eff = params_ptr->sys.cmd.vq_max;
+
+    /* Circular voltage limit: keep Vq²+Vd² ≤ (Vdc×vdc_coeff)².
+     * Only applied when FW is disabled — FW handles the circle via Id injection when enabled.
+     * Uses last ISR0's Vd so the combined vector never overdrives SVPWM. */
+    if (params_ptr->ctrl.flux_weaken.en == Dis)
+    {
+        float v_circle   = vars_ptr->v_dc * params_ptr->ctrl.flux_weaken.vdc_coeff;
+        float vq_max_dyn = sqrtf(MAX(POW_TWO(v_circle) - POW_TWO(vars_ptr->v_qd_r_cmd.d), 0.0f));
+        vq_max_eff = MIN(vq_max_eff, vq_max_dyn);
+    }
+
+    /* Clamp to effective Vq ceiling. Dropout handled by state machine
+     * (w_cmd_int_below_thresh_low -> Brake_Boot), same as all other modes. */
+    vq_target = MIN(vq_target, vq_max_eff);
+
+    /* Slew-rate limit: lib owns the ramp, BSP hook no longer needed. */
+    vars_ptr->vq_cmd_ext = RateLimit(params_ptr->sys.rate_lim.vq_cmd * params_ptr->sys.samp.ts1,
+                                     vq_target,
+                                     vars_ptr->vq_cmd_ext);
+
+    vars_ptr->v_qd_r_cmd.q = vars_ptr->vq_cmd_ext * vars_ptr->dir;
+    FLUX_WEAKEN_RunISR1(motor_ptr);
+    CTRL_FILTS_RunAllISR1(motor_ptr);
+    POW_RunObsISR1(motor_ptr);
+}
+#endif /* CTRL_METHOD_RFO — end of Vq_OL_To_CL / Vq_CL block */
 /**
  * @brief Entry function for the Speed_OL_To_CL transition state (RFO/SFO)
  *
@@ -1618,12 +1962,14 @@ static void SpeedOLToCLEntry(MOTOR_t *motor_ptr)
     STATE_MACHINE_t *sm_ptr = motor_ptr->sm_ptr;
     CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
     PARAMS_t *params_ptr = motor_ptr->params_ptr;
-
+    
     AB_t la_ab_lead = AB_Zero;
     ELEC_t w0 = (ELEC_t){params_ptr->obs.w_thresh.elec * vars_ptr->dir};
     ELEC_t th0 = Elec_Zero;
     OBS_Reset(motor_ptr, &la_ab_lead, &w0, &th0);
+    motor_ptr->obs_ptr->active = true; // observer seeded for CL; flux estimate valid from here
     TRQ_Reset(motor_ptr);
+    POW_Reset(motor_ptr);
     StopWatchInit(&sm_ptr->vars.speed_ol_to_cl.timer, params_ptr->obs.lock_time, params_ptr->sys.samp.ts1);
     SM_RuntimeFaultEnDis(motor_ptr, En);
 }
@@ -1650,7 +1996,7 @@ static void SpeedOLToCLISR0(MOTOR_t *motor_ptr)
     FeedbackISR0Wrap[motor_ptr->motor_instance](motor_ptr);
 #if defined(CTRL_METHOD_RFO)
     bool prev_state_volt_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup);
-    bool prev_state_curr_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode);
+    bool prev_state_curr_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup);
 #elif defined(CTRL_METHOD_SFO)
     bool prev_state_volt_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup) || Mode(params_ptr, Profiler_Mode);
     // bool prev_state_curr_ol = false;
@@ -1703,7 +2049,7 @@ static void SpeedOLToCLISR1(MOTOR_t *motor_ptr)
 
 #if defined(CTRL_METHOD_RFO)
     bool prev_state_volt_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup);
-    bool prev_state_curr_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode);
+    bool prev_state_curr_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup);
 #elif defined(CTRL_METHOD_SFO)
     bool prev_state_volt_ol = Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup) || Mode(params_ptr, Profiler_Mode);
     // bool prev_state_curr_ol = false;
@@ -1724,6 +2070,7 @@ static void SpeedOLToCLISR1(MOTOR_t *motor_ptr)
 #endif
     CTRL_FILTS_RunAllISR1(motor_ptr);
     StopWatchRun(&sm_ptr->vars.speed_ol_to_cl.timer);
+    POW_RunObsISR1(motor_ptr);
 }
 
 /**
@@ -1776,7 +2123,7 @@ static void SpeedOLToCLExit(MOTOR_t *motor_ptr)
     {
         CURRENT_CTRL_Reset(motor_ptr);
     }
-    else if (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode))
+    else if (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup))
     {
         ctrl_ptr->curr.en_ff = true;
     }
@@ -1900,6 +2247,7 @@ static void DynoLockExit(MOTOR_t *motor_ptr)
 #endif
 
     TRQ_Reset(motor_ptr);
+    POW_Reset(motor_ptr);
 #if defined(CTRL_METHOD_RFO)
     //	Ideal case in RFO:
     //		1) i_qd_r_cmd == i_qd_r_fb == {0.0f,0.0f}
@@ -1942,10 +2290,26 @@ static void MotorProfEntry(MOTOR_t *motor_ptr)
 {
     STATE_MACHINE_t *sm_ptr = motor_ptr->sm_ptr;
 
-    hw_fcn.EnterCriticalSection(); // --------------------
-    PROFILER_Entry(motor_ptr);
-    sm_ptr->current = sm_ptr->next; // must be in critical section
-    hw_fcn.ExitCriticalSection();   // --------------------
+    if (sm_ptr->next == Prof_Finished)
+    {
+        // Prof_Finished: gate driver to high-Z first, then short CS wraps
+        // PROFILER_Entry (params copy + kp/ki + CURRENT_CTRL_Init) and state
+        // update atomically. Heavy cleanup (PROFILER_Init) runs after CS —
+        // ISR0 already sees Prof_Finished so Speed_CL handler won't execute.
+        hw_fcn.GateDriverEnterHighZ(motor_ptr->motor_instance);
+        hw_fcn.EnterCriticalSection();          // --------------------
+        PROFILER_Entry(motor_ptr);              // fast: params copy + gains
+        sm_ptr->current = sm_ptr->next;         // atomic with params copy
+        hw_fcn.ExitCriticalSection();           // --------------------
+        PROFILER_FinishDeInit(motor_ptr);
+    }
+    else
+    {
+        hw_fcn.EnterCriticalSection(); // --------------------
+        PROFILER_Entry(motor_ptr);
+        sm_ptr->current = sm_ptr->next; // must be in critical section
+        hw_fcn.ExitCriticalSection();   // --------------------
+    }
 }
 
 /**
@@ -2049,6 +2413,7 @@ static void TorqueCLISR1(MOTOR_t *motor_ptr)
     vars_ptr->T_cmd_int = RateLimit(params_ptr->sys.rate_lim.T_cmd * params_ptr->sys.samp.ts1, vars_ptr->T_cmd_prot, vars_ptr->T_cmd_int);
     vars_ptr->la_cmd_mtpa = LUT1DInterp(&params_ptr->motor.mtpa_lut, ABS(vars_ptr->T_cmd_int));
     vars_ptr->la_cmd_final = vars_ptr->la_cmd_mtpa; // No flux weakening in torque control mode
+    POW_RunObsISR1(motor_ptr);
 }
 #elif defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_TBC)
 
@@ -2150,6 +2515,7 @@ static void CurrentCLISR1(MOTOR_t *motor_ptr)
     PHASE_ADV_RunISR1(motor_ptr);
     vars_ptr->i_qd_r_cmd = vars_ptr->i_qd_r_ref; // No flux weakening in current control mode
 #endif
+    POW_RunObsISR1(motor_ptr);
 }
 #endif
 
@@ -2180,6 +2546,7 @@ static void CurrentOLEntry(MOTOR_t *motor_ptr)
     vars_ptr->i_cmd_ext = params_ptr->ctrl.curr.i_cmd_ol;
     vars_ptr->i_cmd_int = 0.0f;
     CURRENT_CTRL_Reset(motor_ptr);
+    POW_Reset(motor_ptr); // bumpless power estimate start (Current_OL is an open-loop entry point)
     ctrl_ptr->curr.en_ff = false;
     hw_fcn.EnterCriticalSection(); // --------------------
     if (Mode(params_ptr, Profiler_Mode))
@@ -2260,6 +2627,7 @@ static void CurrentOLISR1(MOTOR_t *motor_ptr)
     vars_ptr->i_cmd_int = RateLimit(params_ptr->sys.rate_lim.i_cmd * params_ptr->sys.samp.ts1, vars_ptr->i_cmd_prot, vars_ptr->i_cmd_int);
     vars_ptr->i_qd_r_ref = (QD_t){vars_ptr->i_cmd_int, 0.0f}; // No phase advance in open loop
     vars_ptr->i_qd_r_cmd = vars_ptr->i_qd_r_ref;              // No flux weakening in current control mode
+    POW_RunObsISR1(motor_ptr);
 }
 #endif
 
@@ -2411,15 +2779,15 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
             {
                 next = Prof_Rot_Lock;
             }
-            else if (w_cmd_ext_above_thresh_low && params_ptr->sys.catch_spin.time && (Mode(params_ptr,Speed_Mode_FOC_Sensorless_SixPulse_Startup)||Mode(params_ptr,Speed_Mode_FOC_Sensorless_Align_Startup)|| Mode(params_ptr,Speed_Mode_FOC_Sensorless_Volt_Startup)|| Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Speed_Mode_FOC_Hall)))
+            else if (w_cmd_ext_above_thresh_low && params_ptr->sys.catch_spin.time && (Mode(params_ptr,Speed_Mode_FOC_Sensorless_SixPulse_Startup)||Mode(params_ptr,Speed_Mode_FOC_Sensorless_Align_Startup)|| Mode(params_ptr,Speed_Mode_FOC_Sensorless_Volt_Startup)|| Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Speed_Mode_FOC_Hall) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup)))
             {
                 next = Catch_Spin;
             }
-            else if (w_cmd_ext_above_thresh_low && (Mode(params_ptr, Volt_Mode_Open_Loop) || (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup) && no_speed_reset_required)))
+            else if (w_cmd_ext_above_thresh_low && (Mode(params_ptr, Volt_Mode_Open_Loop) || ((Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup) || Mode(params_ptr, Vq_Mode_FOC_Sensorless_Volt_Startup)) && no_speed_reset_required)))
             {
                 next = Volt_OL;
             }
-            else if ((w_cmd_ext_above_thresh_low && no_speed_reset_required && (Mode(params_ptr,Speed_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr,Speed_Mode_FOC_Encoder_Align_Startup))) ||
+            else if ((w_cmd_ext_above_thresh_low && no_speed_reset_required && (Mode(params_ptr,Speed_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr,Speed_Mode_FOC_Encoder_Align_Startup) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup))) ||
                 (i_cmd_ext_above_thresh && (Mode(params_ptr,Curr_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr,Curr_Mode_FOC_Encoder_Align_Startup))))
             {
                 next = Align;
@@ -2497,7 +2865,7 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
             next = Fault;
         }
 #if defined(CTRL_METHOD_RFO)
-        else if (w_cmd_int_below_thresh_low && (Mode(params_ptr, Volt_Mode_Open_Loop) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup)))
+        else if (w_cmd_int_below_thresh_low && (Mode(params_ptr, Volt_Mode_Open_Loop) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Volt_Startup) || Mode(params_ptr, Vq_Mode_FOC_Sensorless_Volt_Startup)))
         {
             next = Brake_Boot;
         }
@@ -2505,6 +2873,10 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
         {
             sm_ptr->vars.speed_reset_required = true;
             next = Speed_OL_To_CL;
+        }
+        else if (w_cmd_int_above_thresh_high && Mode(params_ptr, Vq_Mode_FOC_Sensorless_Volt_Startup))
+        {
+            next = Vq_OL_To_CL;
         }
 #elif defined(CTRL_METHOD_SFO)
         else if ((w_cmd_int_below_thresh_low && (Mode(params_ptr,Volt_Mode_Open_Loop) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_Volt_Startup)))
@@ -2535,12 +2907,12 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
         {
             next = Fault;
         }
-        else if ((w_cmd_int_below_thresh_low && (Mode(params_ptr,Curr_Mode_Open_Loop) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_Curr_Startup)))
+        else if ((w_cmd_int_below_thresh_low && (Mode(params_ptr,Curr_Mode_Open_Loop) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup)))
             || (cmd_below_thresh && Mode(params_ptr,Profiler_Mode)))
         {
             next = Brake_Boot;
         }
-        else if (w_cmd_int_above_thresh_high && (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode)))
+        else if (w_cmd_int_above_thresh_high && (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Profiler_Mode) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup)))
         {
             sm_ptr->vars.speed_reset_required = true;
             next = Speed_OL_To_CL;
@@ -2557,7 +2929,7 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
         }
         else if (StopWatchIsDone(&sm_ptr->vars.align.timer))
         {
-            if ((w_cmd_ext_below_thresh_low && (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr, Speed_Mode_FOC_Encoder_Align_Startup))) ||
+            if ((w_cmd_ext_below_thresh_low && (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr, Speed_Mode_FOC_Encoder_Align_Startup) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup))) ||
                 (i_cmd_ext_below_thresh && (Mode(params_ptr, Curr_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr, Curr_Mode_FOC_Encoder_Align_Startup))))
             {
                 next = Brake_Boot;
@@ -2575,6 +2947,10 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
             {
                 sm_ptr->vars.speed_reset_required = true;
                 next = Position_CL;
+            }
+            else if (w_cmd_ext_above_thresh_low && Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup))
+            {
+                next = Current_OL;
             }
         }
         break;
@@ -2776,6 +3152,40 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
         break;
 #endif
 #if defined(CTRL_METHOD_RFO)
+    case Vq_OL_To_CL:
+        if (!vars_ptr->en)
+        {
+            next = Init;
+        }
+        else if (fault_trigger)
+        {
+            next = Fault;
+        }
+        else if (w_cmd_int_below_thresh_low && Mode(params_ptr, Vq_Mode_FOC_Sensorless_Volt_Startup))
+        {
+            next = Brake_Boot;
+        }
+        else if (StopWatchIsDone(&sm_ptr->vars.speed_ol_to_cl.timer))
+        {
+            next = Vq_CL;
+        }
+        break;
+    case Vq_CL:
+        if (!vars_ptr->en)
+        {
+            next = Init;
+        }
+        else if (fault_trigger)
+        {
+            next = Fault;
+        }
+        else if (w_cmd_int_below_thresh_low && Mode(params_ptr, Vq_Mode_FOC_Sensorless_Volt_Startup))
+        {
+            next = Brake_Boot;
+        }
+        break;
+#endif
+#if defined(CTRL_METHOD_RFO)
     case Dyno_Lock:
         if (!vars_ptr->en)
         {
@@ -2825,7 +3235,7 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
         {
             next = Fault;
         }
-        if (cmd_below_thresh)
+        else if (cmd_below_thresh)
         {
             next = Brake_Boot;
         }
@@ -2843,7 +3253,7 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
         {
             next = Fault;
         }
-        if (cmd_below_thresh)
+        else if (cmd_below_thresh)
         {
             next = Brake_Boot;
         }
@@ -2915,7 +3325,7 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
             next = Fault;
         }
 #if defined(CTRL_METHOD_RFO)
-        else if ((w_cmd_int_below_thresh_high && (Mode(params_ptr,Speed_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_SixPulse_Startup) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_Volt_Startup) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_Curr_Startup)))
+        else if ((w_cmd_int_below_thresh_high && (Mode(params_ptr,Speed_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_SixPulse_Startup) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_Volt_Startup) || Mode(params_ptr,Speed_Mode_FOC_Sensorless_Curr_Startup) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup)))
             || ((sm_ptr->vars.high_freq.used ? w_cmd_int_below_thresh_low : w_cmd_int_below_thresh_high) && Mode(params_ptr,Speed_Mode_FOC_Sensorless_HighFreq_Startup))
             || (w_cmd_int_below_thresh_low && (Mode(params_ptr, Speed_Mode_FOC_Encoder_Align_Startup) || Mode(params_ptr,Speed_Mode_FOC_Hall)))
             || (cmd_below_thresh && Mode(params_ptr,Profiler_Mode)))
@@ -2982,7 +3392,7 @@ static void ConditionCheck(MOTOR_t *motor_ptr)
             {
                 next = Volt_OL;
             }
-            else if (w_cmd_ext_above_thresh_low && Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Startup))
+            else if (w_cmd_ext_above_thresh_low && (Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Startup) || Mode(params_ptr, Speed_Mode_FOC_Sensorless_Align_Curr_Startup)))
             {
                 next = Align;
             }
@@ -3042,6 +3452,12 @@ void STATE_MACHINE_Init()
         motor[motor_ins].sm_ptr->states[Six_Pulse] = (STATE_t){&SixPulseEntry, &SixPulseExit, &SixPulseISR0, &SixPulseISR1};
         motor[motor_ins].sm_ptr->states[High_Freq] = (STATE_t){&HighFreqEntry, &HighFreqExit, &HighFreqISR0, &HighFreqISR1};
         motor[motor_ins].sm_ptr->states[Speed_OL_To_CL] = (STATE_t){&SpeedOLToCLEntry, &SpeedOLToCLExit, &SpeedOLToCLISR0, &SpeedOLToCLISR1};
+#endif
+#if defined(CTRL_METHOD_RFO)
+        motor[motor_ins].sm_ptr->states[Vq_OL_To_CL] = (STATE_t){&VqOLToCLEntry, &VqOLToCLExit, &VqOLToCLISR0, &VqOLToCLISR1};
+        motor[motor_ins].sm_ptr->states[Vq_CL] = (STATE_t){&VqCLEntry, &VqCLExit, &VqCLISR0, &VqCLISR1};
+#endif
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
         motor[motor_ins].sm_ptr->states[Dyno_Lock] = (STATE_t){&DynoLockEntry, &DynoLockExit, &DynoLockISR0, &DynoLockISR1};
         motor[motor_ins].sm_ptr->states[Prof_Rot_Lock] = (STATE_t){&MotorProfEntry, &MotorProfExit, &MotorProfISR0, &EmptyFcn};
         motor[motor_ins].sm_ptr->states[Prof_R] = (STATE_t){&MotorProfEntry, &MotorProfExit, &MotorProfISR0, &EmptyFcn};

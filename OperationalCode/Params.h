@@ -48,9 +48,9 @@
 #endif
 
 // Latest firmware version, 0xAABC==vAA.B.C, Example: 0x0150==v1.5.0.
-#define FIRMWARE_VER (0x0320UL)    /**< Firmware version encoded as 0xAABC = vAA.B.C */
+#define FIRMWARE_VER (0x0330UL)    /**< Firmware version encoded as 0xAABC = vAA.B.C */
 #define PARAMS_CODE (~0xBADC0DEUL) /**< Magic code that identifies a valid parameter set (inverted key) */
-#define PARAMS_VER (0x0006UL)      /**< Parameter structure version — increment when PARAMS_t layout changes */
+#define PARAMS_VER (0x0007UL)      /**< Parameter structure version — increment when PARAMS_t layout changes */
 #if defined(CTRL_METHOD_RFO)
 #define BUILD_CONFIG_ID (0x0000UL) /**< Build configuration ID: 0 = RFO */
 #elif defined(CTRL_METHOD_SFO)
@@ -201,7 +201,8 @@ typedef enum
 typedef enum
 {
     Hyb_Mod = 0U,    /**< Hybrid modulation: shifts PWM vectors to create ADC sampling windows */
-    Phase_Shift = 1U /**< Phase-shifted PWM: creates fixed ADC sampling window per phase */
+    Phase_Shift = 1U, /**< Phase-shifted PWM: creates fixed ADC sampling window per phase */
+    Low_Noise_Phase_shift_PWM = 2U /**< Low noise PWM for single shunt current measurement */   
 } SINGLE_SHUNT_MEAS_TYPE_t;
 
 /**
@@ -223,8 +224,17 @@ typedef struct
     float ki;                      /**< Duty cycle correction gain for hybrid modulation */
     float adc_t_sh_delay;          /**< Phase-shift PWM ADC switch delay time [sec] */
     float adc_d_sh_delay;          /**< Phase-shift PWM ADC switch delay duty [%] */
+    float low_noise_to_phase_shift_thres;    /**< Low noise PWM to regular phase shift transfer threshold, in mi [%] */
+    float phase_shift_to_low_noise_thres;    /**< regular phase shift  to Low noise PWM transfer threshold, in mi [%] */
     SINGLE_SHUNT_MEAS_TYPE_t type; /**< Current reconstruction method (hybrid or phase-shift) */
 } SINGLE_SHUNT_CS_t;
+
+typedef struct
+{
+    float adc_t_sample_delay;          /**<  ADC sample delay time [sec] */
+    float adc_d_sample_delay;          /**<  ADC sample delay duty [%] */
+} LEG_SHUNT_CS_t;
+
 
 /**
  * @brief Current sensor (shunt / active) configuration parameters
@@ -238,6 +248,7 @@ typedef struct
         SHUNT_HYB_MOD_t hyb_mod;        /**< Hybrid modulation parameters (single-shunt only) */
         SINGLE_SHUNT_CS_t single_shunt; /**< Phase-shift modulation parameters (single-shunt only) */
     };
+    LEG_SHUNT_CS_t  leg_shunt;
     float res;                     /**< Shunt resistance [ohm] (used when cs_meas_type = Shunt_Res) */
     float current_sensitivity;     /**< Sensor sensitivity [V/A] (used when cs_meas_type = Active_Sensor) */
     int8_t current_sense_polarity; /**< Measurement polarity: +1 = low-side, -1 = high-side */
@@ -275,6 +286,10 @@ typedef struct
 {
     ELEC_t w_cmd;    /**< Speed command ramp rate [rad/sec-elec / sec] */
     ELEC_t w_ol_cmd; /**< Open-loop speed command ramp rate [rad/sec-elec / sec] */
+    ELEC_t w_hfi_cmd; /**< HFI-active speed command ramp rate [rad/sec-elec / sec].
+                       *   Applied when sm.high_freq.used == true so HFI can track
+                       *   the reference without saturating the PLL. If 0, falls
+                       *   back to w_cmd for backward compatibility. */
 #if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_TBC)
     float i_cmd; /**< Current command ramp rate [A/sec] */
 #elif defined(CTRL_METHOD_SFO)
@@ -282,6 +297,7 @@ typedef struct
 #endif
 #if defined(CTRL_METHOD_RFO)
     float p_cmd; /**< Position command ramp rate [rad/sec] */
+    float vq_cmd; /**< Vq voltage command slew rate [Vpk/sec] (Vq_Mode only) */
 #endif
 } RATE_LIM_PARAMS_t;
 
@@ -304,6 +320,19 @@ typedef struct
     float zero_current_thres; /**< Current threshold below which a phase is considered open [A] */
 } PHASE_LOSS_PARAMS_t;
 
+
+#if defined(CTRL_METHOD_RFO)
+/**
+ * @brief Rotor stall detection parameters (RFO only)
+ */
+typedef struct
+{
+   float stall_coefficient; /**< Margin factor applied to applied-voltage magnitude before comparison [#] */
+   float filt;               /**< Low-pass filter bandwidth for stall detection voltage/current [rad/sec] */
+   float stall_current;      /**< Minimum current magnitude to qualify as a stall condition [A] */
+   float threshold_time;     /**< Debounce time to confirm/clear a stall condition [sec] */
+} STALL_DETECTION_PARAMS_t;
+#endif
 /**
  * @brief Fault detection thresholds and reaction configuration
  */
@@ -320,6 +349,16 @@ typedef struct
     float clr_try_period;           /**< Fault-clear retry period [sec] */
     uint32_t watchdog_time;         /**< Watchdog reset timeout [ms] */
     PHASE_LOSS_PARAMS_t phase_loss; /**< Phase loss detection parameters */
+    float offset_curr_min_limit;    /**< Min acceptable voltage offset [V] */
+    float offset_curr_max_limit;    /**< Max acceptable voltage offset [V] */
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    float flux_max_thresh;           /**< Rotor flux max fault threshold [Wb]; default = lam * 1.5 */
+    float flux_min_thresh;           /**< Rotor flux min fault threshold [Wb]; default = lam * 0.3 */
+    float flux_fault_time;          /**< Rotor flux fault debounce time [sec]; default = 0.1 */
+#endif
+#if defined(CTRL_METHOD_RFO)
+    STALL_DETECTION_PARAMS_t  stall_detection; /**< stall detection parameters */
+#endif
 } FAULT_PARAMS_t;
 
 /**
@@ -345,7 +384,9 @@ typedef struct
     float T_max; /**< Full-scale torque command [Nm] */
 #endif
 #if defined(CTRL_METHOD_RFO)
-    float p_max; /**< Full-scale position command [rad] */
+    float p_max;  /**< Full-scale position command [rad] */
+    float vq_max; /**< Full-scale Vq voltage command [Vpk] (Vq_Mode only) */
+    float vq_damp; /**< Active Vq damping gain [V/A] (fraction of kp_q for observer stability) */
 #endif
 } CMD_PARAMS_t;
 
@@ -483,6 +524,7 @@ typedef struct
     float spd_ar_wp[2]; // [Ra/sec], speed anti-resonant filter's pole locations
     float acc_w0;       // [Ra/sec], cut off frequency for acceleration estimation filter
     float trq_w0;       // [Ra/sec], cut off frequency for torque estimation filter
+    float pow_w0;       // [Ra/sec], cut off frequency for power estimation filter
 } FILTER_PARAMS_t;
 
 typedef enum
@@ -533,8 +575,15 @@ typedef enum
     Profiler_Mode, // Profiler mode
 #endif
 #if defined(CTRL_METHOD_RFO)
-    Position_Mode_FOC_Encoder_Align_Startup // Closed-loop sensored-foc position control with encoder feedback and
-                                            // pre-alignment at startup
+    Position_Mode_FOC_Encoder_Align_Startup, // Closed-loop sensored-foc position control with encoder feedback and
+                                             // pre-alignment at startup
+#endif
+#if defined(CTRL_METHOD_RFO)
+    Vq_Mode_FOC_Sensorless_Volt_Startup, // Direct Vq voltage control (RFO only); V/Hz startup -> Vq_OL_To_CL -> Vq_CL
+#endif
+#if defined(CTRL_METHOD_RFO)
+    Speed_Mode_FOC_Sensorless_Align_Curr_Startup  // Closed-loop sensorless-foc speed control with pre-alignment
+                                                 // followed by open-loop current control (I/F OL) at startup
 #endif
 } CTRL_MODE_t;
 
@@ -615,12 +664,21 @@ typedef enum
     Space_Vector_Modulation = 1,
 } MOD_t;
 
+typedef enum
+{
+    Five_Seg_MI_Based = 0,
+    Five_Seg_Speed_Based = 1,
+} FIVE_SEG_MODE_t;
+
 typedef struct
 {
     EN_DIS_t en;
     float active_mi;   // [0-1] 7-segment to 5-segment switchover modulation index
     float inactive_mi; // [0-1] 5-segment to 7-segment switchover modulation index
     float w0_filt;     // [Ra/sec], modulation index low pass filter bandwidth
+    FIVE_SEG_MODE_t mode;    // Switchover mode selector
+	ELEC_t active_w;         // [rad/sec-elec] speed to activate DPWM
+    ELEC_t inactive_w;       // [rad/sec-elec] speed to deactivate DPWM
 } FIVE_SEG_PARAMS_t;
 
 typedef struct
@@ -703,12 +761,21 @@ typedef struct
     PLL_PARAMS_t pll;                  // [], phase lock loop
     float bw_red_coeff;                // [%], bandwidth reduction coefficient applied to current loop (RFO) or flux/delta loops (SFO)
                                        // when running high frequency injection
+    float vd_lim_ratio;                // [#], ratio (0..1) applied to v_max.d for the d-axis PI output limit during HFI mode.
+                                       // Smaller values constrain the d-axis voltage command harder, improving stability
+                                       // against angle-error-induced fake Id at higher HFI speeds. Typical: 0.25.
     float lock_time;                   // [sec], lock time in sec
+    float saliency_th_offset;          // [Ra-elec], initial rotor-angle offset applied at HFI entry to compensate
+                                       // for motor saliency direction. Default 0.0f (Ld < Lq, normal case). For
+                                       // motors with Ld > Lq the tracking axis is rotated 90 electrical deg, so set
+                                       // this to +/- PI/2 (~1.5707963f) to correct the seed angle. Sign is applied
+                                       // internally based on commanded direction.
 } HIGH_FREQ_INJ_PARAMS_t;
 
 typedef struct
 {
     bool overwrite;              // [], whether to overwrite params.motor.x with the results after being done
+    bool dis_speed_ff; 			 // [], enable or disable speed loop feedforward in the profiler mode  
     float cmd_thresh;            // [%], command threshold for starting
     float cmd_hyst;              // [%], command hysteresis for stopping
     float i_cmd_dc;              // [A], dc current command
@@ -725,6 +792,7 @@ typedef struct
     float kp_idc;                // [V/A], dc current controller's kp
     float ki_idc;                // [(V/A).(Ra/sec)], dc current controller's ki
     float w0_flux;               // [Ra/sec], flux-estimation low-pass-filter's bandwidth
+    float rate_lim_ramp_down;     // [(Ra/sec-elec)/sec], speed ramp-down rate during inertia measurement
 
 } PROFILER_PARAMS_t;
 

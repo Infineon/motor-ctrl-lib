@@ -132,6 +132,176 @@ static void SVMCalcSectorDutyMIISR0(MOTOR_t *motor_ptr)
 RAMFUNC_END
 
 /**
+ * @brief Compute asymmetric PWM compare values for phase-shift single-shunt sensing (ISR0)
+ *
+ * Computes duty_first_shift and duty_second_shift to widen any active vector whose
+ * normalised on-time is shorter than adc_d_min, ensuring the ADC has a sufficient
+ * measurement window. Rescales duty_first and duty_second proportionally if their
+ * combined total would exceed the period remaining after the shifts. Handles 5-segment
+ * switching by doubling duty_zero when enabled. Maps per-sector independent rise and
+ * fall compare values (compare0..compare2 rise/fall) to d_uvw_cmd and d_uvw_cmd_fall,
+ * and sets xyz_idx and uvw_idx for downstream current reconstruction.
+ *
+ * @param motor_ptr Pointer to motor structure
+ */
+static void SVMPhaseShiftPWMDutyCalc(MOTOR_t *motor_ptr)
+{
+	PARAMS_t *params_ptr = motor_ptr->params_ptr;
+    CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
+    CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
+    
+	if (ctrl_ptr->volt_mod.svm.duty_first < params_ptr->sys.analog.shunt.single_shunt.adc_d_min)
+    {
+        ctrl_ptr->volt_mod.svm.duty_first_shift = (params_ptr->sys.analog.shunt.single_shunt.adc_d_min - ctrl_ptr->volt_mod.svm.duty_first) * 0.5f;
+    }
+    else
+    {
+        ctrl_ptr->volt_mod.svm.duty_first_shift = 0.0f;
+    }
+    if (ctrl_ptr->volt_mod.svm.duty_second < (params_ptr->sys.analog.shunt.single_shunt.adc_d_min + ctrl_ptr->volt_mod.svm.duty_first_shift))
+    {
+        ctrl_ptr->volt_mod.svm.duty_second_shift = params_ptr->sys.analog.shunt.single_shunt.adc_d_min + ctrl_ptr->volt_mod.svm.duty_first_shift - ctrl_ptr->volt_mod.svm.duty_second;
+    }
+    else
+    {
+        ctrl_ptr->volt_mod.svm.duty_second_shift = 0.0f;
+    }
+
+    float total_duty = ctrl_ptr->volt_mod.svm.duty_first + ctrl_ptr->volt_mod.svm.duty_second;
+    float available_duty = 1.0f - ctrl_ptr->volt_mod.svm.duty_first_shift - ctrl_ptr->volt_mod.svm.duty_second_shift;
+
+    if (total_duty > available_duty)
+    {
+        ctrl_ptr->volt_mod.svm.duty_first = ctrl_ptr->volt_mod.svm.duty_first * available_duty / total_duty;
+        ctrl_ptr->volt_mod.svm.duty_second = ctrl_ptr->volt_mod.svm.duty_second * available_duty / total_duty;
+    }
+    ctrl_ptr->volt_mod.svm.duty_zero = available_duty - ctrl_ptr->volt_mod.svm.duty_first - ctrl_ptr->volt_mod.svm.duty_second + 2 * ctrl_ptr->volt_mod.svm.duty_first_shift;
+
+    if (params_ptr->ctrl.volt.five_seg.en == En)
+    {
+        // 5-segment vs 7-segment voltage application
+        if (ctrl_ptr->volt_mod.svm.five_segment)
+        {
+            ctrl_ptr->volt_mod.svm.duty_zero = ctrl_ptr->volt_mod.svm.duty_zero * 2.0f - 2 * ctrl_ptr->volt_mod.svm.duty_first_shift;
+        }
+    }
+
+    ctrl_ptr->volt_mod.uvw_idx_prev = ctrl_ptr->volt_mod.uvw_idx;
+
+    float compare0_rise, compare0_fall, compare1_rise, compare1_fall, compare2_rise, compare2_fall;
+
+    compare0_rise = 1.0f - ctrl_ptr->volt_mod.svm.duty_zero * 0.5f + ctrl_ptr->volt_mod.svm.duty_first_shift;
+    compare0_fall = compare0_rise - (2 * ctrl_ptr->volt_mod.svm.duty_first_shift);
+    compare1_rise = 1.0f - ctrl_ptr->volt_mod.svm.duty_zero * 0.5f - ctrl_ptr->volt_mod.svm.duty_first - ctrl_ptr->volt_mod.svm.duty_first_shift;
+    compare1_fall = compare1_rise + (2 * ctrl_ptr->volt_mod.svm.duty_first_shift);
+    compare2_rise = MAX((1.0f - ctrl_ptr->volt_mod.svm.duty_zero * 0.5f - ctrl_ptr->volt_mod.svm.duty_first - ctrl_ptr->volt_mod.svm.duty_second - ctrl_ptr->volt_mod.svm.duty_second_shift),0);
+    compare2_fall = MAX((compare2_rise + (2 * ctrl_ptr->volt_mod.svm.duty_second_shift)), 0);
+
+    switch (ctrl_ptr->volt_mod.svm.sector)
+    {
+    default:
+    case 0x1: // sector 1
+        vars_ptr->d_uvw_cmd.u = compare0_rise;
+        vars_ptr->d_uvw_cmd_fall.u = compare0_fall;
+        vars_ptr->d_uvw_cmd.v = compare1_rise;
+        vars_ptr->d_uvw_cmd_fall.v = compare1_fall;
+        vars_ptr->d_uvw_cmd.w = compare2_rise;
+        vars_ptr->d_uvw_cmd_fall.w = compare2_fall;
+        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(0U, 1U, 2U);
+        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(0U, 1U, 2U);
+        break;
+    case 0x2: // sector 2
+        vars_ptr->d_uvw_cmd.v = compare0_rise;
+        vars_ptr->d_uvw_cmd_fall.v = compare0_fall;
+        vars_ptr->d_uvw_cmd.u = compare1_rise;
+        vars_ptr->d_uvw_cmd_fall.u = compare1_fall;
+        vars_ptr->d_uvw_cmd.w = compare2_rise;
+        vars_ptr->d_uvw_cmd_fall.w = compare2_fall;
+        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(1U, 0U, 2U);
+        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(1U, 0U, 2U);
+        break;
+    case 0x3: // sector 3
+        vars_ptr->d_uvw_cmd.v = compare0_rise;
+        vars_ptr->d_uvw_cmd_fall.v = compare0_fall;
+        vars_ptr->d_uvw_cmd.w = compare1_rise;
+        vars_ptr->d_uvw_cmd_fall.w = compare1_fall;
+        vars_ptr->d_uvw_cmd.u = compare2_rise;
+        vars_ptr->d_uvw_cmd_fall.u = compare2_fall;
+        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(1U, 2U, 0U);
+        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(2U, 0U, 1U);
+        break;
+    case 0x4: // sector 4
+        vars_ptr->d_uvw_cmd.w = compare0_rise;
+        vars_ptr->d_uvw_cmd_fall.w = compare0_fall;
+        vars_ptr->d_uvw_cmd.v = compare1_rise;
+        vars_ptr->d_uvw_cmd_fall.v = compare1_fall;
+        vars_ptr->d_uvw_cmd.u = compare2_rise;
+        vars_ptr->d_uvw_cmd_fall.u = compare2_fall;
+        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(2U, 1U, 0U);
+        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(2U, 1U, 0U);
+        break;
+    case 0x5: // sector 5
+        vars_ptr->d_uvw_cmd.w = compare0_rise;
+        vars_ptr->d_uvw_cmd_fall.w = compare0_fall;
+        vars_ptr->d_uvw_cmd.u = compare1_rise;
+        vars_ptr->d_uvw_cmd_fall.u = compare1_fall;
+        vars_ptr->d_uvw_cmd.v = compare2_rise;
+        vars_ptr->d_uvw_cmd_fall.v = compare2_fall;
+        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(2U, 0U, 1U);
+        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(1U, 2U, 0U);
+        break;
+    case 0x6: // sector 6
+        vars_ptr->d_uvw_cmd.u = compare0_rise;
+        vars_ptr->d_uvw_cmd_fall.u = compare0_fall;
+        vars_ptr->d_uvw_cmd.w = compare1_rise;
+        vars_ptr->d_uvw_cmd_fall.w = compare1_fall;
+        vars_ptr->d_uvw_cmd.v = compare2_rise;
+        vars_ptr->d_uvw_cmd_fall.v = compare2_fall;
+        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(0U, 2U, 1U);
+        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(0U, 2U, 1U);
+        break;
+    }
+	
+}
+
+/**
+ * @brief Compute phase-shift single-shunt ADC sample trigger points (ISR0)
+ *
+ * Places two ADC trigger instants within the widened active-vector windows produced
+ * by SVMPhaseShiftPWMDutyCalc(). d_samp[1] is set to the rise compare of the first
+ * active vector (xyz index 1) plus the larger of half duty_first or adc_d_min, offset
+ * by adc_d_sh_delay. d_samp[0] is set equivalently for the second active vector
+ * (xyz index 2) using duty_second. d_samp[0] < d_samp[1] always since the second
+ * active vector rises before the first in the up-count sequence.
+ *
+ * @param motor_ptr Pointer to motor structure
+ */
+static void SVMPhaseShiftPWMCurrentTrigger(MOTOR_t *motor_ptr)
+{
+	CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
+    CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
+    PARAMS_t *params_ptr = motor_ptr->params_ptr;
+
+    float* d_uvw_cmd = STRUCT_TO_ARRAY(vars_ptr->d_uvw_cmd);
+    
+    if ((ctrl_ptr->volt_mod.svm.duty_first *0.5f) <= params_ptr->sys.analog.shunt.single_shunt.adc_d_min)
+    {   //0.5ta <= TMin, set second sample point to TMin
+       vars_ptr->d_samp[1] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 1U)]) + (params_ptr->sys.analog.shunt.single_shunt.adc_d_min) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
+    }
+    else
+    {   //0.5ta > TMin, set second point to 0.5ta
+       vars_ptr->d_samp[1] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 1U)]) + (ctrl_ptr->volt_mod.svm.duty_first *0.5f) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
+    }
+    if ((ctrl_ptr->volt_mod.svm.duty_second *0.5f) <= params_ptr->sys.analog.shunt.single_shunt.adc_d_min)
+    {   //0.5ta <= TMin, set second sample point to TMin
+       vars_ptr->d_samp[0] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 2U)]) + (params_ptr->sys.analog.shunt.single_shunt.adc_d_min) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
+    }
+    else
+    {   //0.5ta > TMin, set second point to 0.5ta
+       vars_ptr->d_samp[0] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 2U)]) + (ctrl_ptr->volt_mod.svm.duty_second *0.5f) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
+    }
+}
+/**
  * @brief Run space vector modulation at ISR0 rate
  *
  * Calls SVMCalcSectorDutyMIISR0 to obtain the active sector and vector duties.
@@ -168,22 +338,36 @@ static void SVMRunISR0(MOTOR_t *motor_ptr)
 
     if (params_ptr->ctrl.volt.five_seg.en == En)
     {
-        // 5-segment vs 7-segment determination
-        if (ctrl_ptr->volt_mod.mi_filt > params_ptr->ctrl.volt.five_seg.active_mi)
-        {
-            ctrl_ptr->volt_mod.svm.five_segment = true;
-        }
-        else if (ctrl_ptr->volt_mod.mi_filt < params_ptr->ctrl.volt.five_seg.inactive_mi)
-        {
-            ctrl_ptr->volt_mod.svm.five_segment = false;
-        }
-
-        // 5-segment vs 7-segment voltage application
-        if (ctrl_ptr->volt_mod.svm.five_segment)
-        {
-            ctrl_ptr->volt_mod.svm.duty_zero *= 2.0f;
-        }
-    }
+		if (params_ptr->ctrl.volt.five_seg.mode == Five_Seg_Speed_Based)
+	    {
+	        // Speed-based DPWM switching
+	        if (vars_ptr->w_final_filt_abs.elec > params_ptr->ctrl.volt.five_seg.active_w.elec)
+	        {
+	            ctrl_ptr->volt_mod.svm.five_segment = true;
+	        }
+	        else if (vars_ptr->w_final_filt_abs.elec < params_ptr->ctrl.volt.five_seg.inactive_w.elec)
+	        {
+				ctrl_ptr->volt_mod.svm.five_segment = false;
+			}
+		}
+		else
+		{
+			// 5-segment vs 7-segment determination
+			if (ctrl_ptr->volt_mod.mi_filt > params_ptr->ctrl.volt.five_seg.active_mi)
+			{
+				ctrl_ptr->volt_mod.svm.five_segment = true;
+			}
+			else if (ctrl_ptr->volt_mod.mi_filt < params_ptr->ctrl.volt.five_seg.inactive_mi)
+			{
+				ctrl_ptr->volt_mod.svm.five_segment = false;
+			}
+		}
+		// 5-segment vs 7-segment voltage application
+		if (ctrl_ptr->volt_mod.svm.five_segment)
+		{
+			ctrl_ptr->volt_mod.svm.duty_zero *= 2.0f;
+		}
+	}
 
     /***************************************
      *    sector 1: 100 & 110        sector 2: 010 & 110         sector 3: 010 & 011         sector 4: 001 & 011 sector
@@ -309,134 +493,67 @@ RAMFUNC_END
 RAMFUNC_BEGIN
 static void SVMPhaseShiftRunISR0(MOTOR_t *motor_ptr)
 {
-    PARAMS_t *params_ptr = motor_ptr->params_ptr;
-    CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
-    CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
-
+	CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
+	PARAMS_t *params_ptr = motor_ptr->params_ptr;
+	 CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;        
     SVMCalcSectorDutyMIISR0(motor_ptr);
-
-    if (ctrl_ptr->volt_mod.svm.duty_first < params_ptr->sys.analog.shunt.single_shunt.adc_d_min)
-    {
-        ctrl_ptr->volt_mod.svm.duty_first_shift = (params_ptr->sys.analog.shunt.single_shunt.adc_d_min - ctrl_ptr->volt_mod.svm.duty_first) * 0.5f;
-    }
-    else
-    {
-        ctrl_ptr->volt_mod.svm.duty_first_shift = 0.0f;
-    }
-    if (ctrl_ptr->volt_mod.svm.duty_second < (params_ptr->sys.analog.shunt.single_shunt.adc_d_min + ctrl_ptr->volt_mod.svm.duty_first_shift))
-    {
-        ctrl_ptr->volt_mod.svm.duty_second_shift = params_ptr->sys.analog.shunt.single_shunt.adc_d_min + ctrl_ptr->volt_mod.svm.duty_first_shift - ctrl_ptr->volt_mod.svm.duty_second;
-    }
-    else
-    {
-        ctrl_ptr->volt_mod.svm.duty_second_shift = 0.0f;
-    }
-
-    float total_duty = ctrl_ptr->volt_mod.svm.duty_first + ctrl_ptr->volt_mod.svm.duty_second;
-    float available_duty = 1.0f - ctrl_ptr->volt_mod.svm.duty_first_shift - ctrl_ptr->volt_mod.svm.duty_second_shift;
-
-    if (total_duty > available_duty)
-    {
-        ctrl_ptr->volt_mod.svm.duty_first = ctrl_ptr->volt_mod.svm.duty_first * available_duty / total_duty;
-        ctrl_ptr->volt_mod.svm.duty_second = ctrl_ptr->volt_mod.svm.duty_second * available_duty / total_duty;
-    }
-    ctrl_ptr->volt_mod.svm.duty_zero = available_duty - ctrl_ptr->volt_mod.svm.duty_first - ctrl_ptr->volt_mod.svm.duty_second + 2 * ctrl_ptr->volt_mod.svm.duty_first_shift;
-
+  
     if (params_ptr->ctrl.volt.five_seg.en == En)
     {
-        // 5-segment vs 7-segment determination
-        if (ctrl_ptr->volt_mod.mi_filt > params_ptr->ctrl.volt.five_seg.active_mi)
-        {
-            ctrl_ptr->volt_mod.svm.five_segment = true;
-        }
-        else if (ctrl_ptr->volt_mod.mi_filt < params_ptr->ctrl.volt.five_seg.inactive_mi)
-        {
-            ctrl_ptr->volt_mod.svm.five_segment = false;
-        }
+		if (params_ptr->ctrl.volt.five_seg.mode == Five_Seg_Speed_Based)
+	    {
+	        // Speed-based DPWM switching
+	        if (vars_ptr->w_final_filt_abs.elec > params_ptr->ctrl.volt.five_seg.active_w.elec)
+	        {
+	            ctrl_ptr->volt_mod.svm.five_segment = true;
+	        }
+			else if (vars_ptr->w_final_filt_abs.elec < params_ptr->ctrl.volt.five_seg.inactive_w.elec)
+			{
+				ctrl_ptr->volt_mod.svm.five_segment = false;
+			}
+		}
+		else
+		{
+			// 5-segment vs 7-segment determination
+	        if (ctrl_ptr->volt_mod.mi_filt > params_ptr->ctrl.volt.five_seg.active_mi)
+	        {
+	            ctrl_ptr->volt_mod.svm.five_segment = true;
+	        }
+	        else if (ctrl_ptr->volt_mod.mi_filt < params_ptr->ctrl.volt.five_seg.inactive_mi)
+	        {
+	            ctrl_ptr->volt_mod.svm.five_segment = false;
+	        }
+		}
 
-        // 5-segment vs 7-segment voltage application
-        if (ctrl_ptr->volt_mod.svm.five_segment)
-        {
-            ctrl_ptr->volt_mod.svm.duty_zero = ctrl_ptr->volt_mod.svm.duty_zero * 2.0f - 2 * ctrl_ptr->volt_mod.svm.duty_first_shift;
-        }
-    }
-
-    ctrl_ptr->volt_mod.uvw_idx_prev = ctrl_ptr->volt_mod.uvw_idx;
-
-    float compare0_rise, compare0_fall, compare1_rise, compare1_fall, compare2_rise, compare2_fall;
-
-    compare0_rise = 1.0f - ctrl_ptr->volt_mod.svm.duty_zero * 0.5f + ctrl_ptr->volt_mod.svm.duty_first_shift;
-    compare0_fall = compare0_rise - (2 * ctrl_ptr->volt_mod.svm.duty_first_shift);
-    compare1_rise = 1.0f - ctrl_ptr->volt_mod.svm.duty_zero * 0.5f - ctrl_ptr->volt_mod.svm.duty_first - ctrl_ptr->volt_mod.svm.duty_first_shift;
-    compare1_fall = compare1_rise + (2 * ctrl_ptr->volt_mod.svm.duty_first_shift);
-    compare2_rise = MAX((1.0f - ctrl_ptr->volt_mod.svm.duty_zero * 0.5f - ctrl_ptr->volt_mod.svm.duty_first - ctrl_ptr->volt_mod.svm.duty_second - ctrl_ptr->volt_mod.svm.duty_second_shift),0);
-    compare2_fall = MAX((compare2_rise + (2 * ctrl_ptr->volt_mod.svm.duty_second_shift)), 0);
-
-    switch (ctrl_ptr->volt_mod.svm.sector)
+    }    
+    
+    if ((params_ptr->sys.analog.shunt.single_shunt.type  == Low_Noise_Phase_shift_PWM) && (ctrl_ptr->volt_mod.svm.five_segment == false)) 
+    {  
+		/*Low noise phase shift is enabled/disable*/
+		if ((ctrl_ptr->volt_mod.svm.duty_first+ctrl_ptr->volt_mod.svm.duty_second) >= params_ptr->sys.analog.shunt.single_shunt.low_noise_to_phase_shift_thres)
+		{   /*ta+tb big, use direct PWM output*/
+		    ctrl_ptr->volt_mod.svm.low_noise_pwm = false;
+		}
+		else if ((ctrl_ptr->volt_mod.svm.duty_first+ctrl_ptr->volt_mod.svm.duty_second) < params_ptr->sys.analog.shunt.single_shunt.phase_shift_to_low_noise_thres)
+		{   /*ta+tb small, switch to low noise phase shift*/
+		    ctrl_ptr->volt_mod.svm.low_noise_pwm  = true;
+	    }
+	}
+	else
+	{
+	    ctrl_ptr->volt_mod.svm.low_noise_pwm  = false;
+	}
+			
+	if(ctrl_ptr->volt_mod.svm.low_noise_pwm   == true)	
+	{	
+	    SVMLowNoisePWMDutyCalc(motor_ptr);
+	}  
+    else 
     {
-    default:
-    case 0x1: // sector 1
-        vars_ptr->d_uvw_cmd.u = compare0_rise;
-        vars_ptr->d_uvw_cmd_fall.u = compare0_fall;
-        vars_ptr->d_uvw_cmd.v = compare1_rise;
-        vars_ptr->d_uvw_cmd_fall.v = compare1_fall;
-        vars_ptr->d_uvw_cmd.w = compare2_rise;
-        vars_ptr->d_uvw_cmd_fall.w = compare2_fall;
-        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(0U, 1U, 2U);
-        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(0U, 1U, 2U);
-        break;
-    case 0x2: // sector 2
-        vars_ptr->d_uvw_cmd.v = compare0_rise;
-        vars_ptr->d_uvw_cmd_fall.v = compare0_fall;
-        vars_ptr->d_uvw_cmd.u = compare1_rise;
-        vars_ptr->d_uvw_cmd_fall.u = compare1_fall;
-        vars_ptr->d_uvw_cmd.w = compare2_rise;
-        vars_ptr->d_uvw_cmd_fall.w = compare2_fall;
-        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(1U, 0U, 2U);
-        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(1U, 0U, 2U);
-        break;
-    case 0x3: // sector 3
-        vars_ptr->d_uvw_cmd.v = compare0_rise;
-        vars_ptr->d_uvw_cmd_fall.v = compare0_fall;
-        vars_ptr->d_uvw_cmd.w = compare1_rise;
-        vars_ptr->d_uvw_cmd_fall.w = compare1_fall;
-        vars_ptr->d_uvw_cmd.u = compare2_rise;
-        vars_ptr->d_uvw_cmd_fall.u = compare2_fall;
-        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(1U, 2U, 0U);
-        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(2U, 0U, 1U);
-        break;
-    case 0x4: // sector 4
-        vars_ptr->d_uvw_cmd.w = compare0_rise;
-        vars_ptr->d_uvw_cmd_fall.w = compare0_fall;
-        vars_ptr->d_uvw_cmd.v = compare1_rise;
-        vars_ptr->d_uvw_cmd_fall.v = compare1_fall;
-        vars_ptr->d_uvw_cmd.u = compare2_rise;
-        vars_ptr->d_uvw_cmd_fall.u = compare2_fall;
-        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(2U, 1U, 0U);
-        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(2U, 1U, 0U);
-        break;
-    case 0x5: // sector 5
-        vars_ptr->d_uvw_cmd.w = compare0_rise;
-        vars_ptr->d_uvw_cmd_fall.w = compare0_fall;
-        vars_ptr->d_uvw_cmd.u = compare1_rise;
-        vars_ptr->d_uvw_cmd_fall.u = compare1_fall;
-        vars_ptr->d_uvw_cmd.v = compare2_rise;
-        vars_ptr->d_uvw_cmd_fall.v = compare2_fall;
-        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(2U, 0U, 1U);
-        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(1U, 2U, 0U);
-        break;
-    case 0x6: // sector 6
-        vars_ptr->d_uvw_cmd.u = compare0_rise;
-        vars_ptr->d_uvw_cmd_fall.u = compare0_fall;
-        vars_ptr->d_uvw_cmd.w = compare1_rise;
-        vars_ptr->d_uvw_cmd_fall.w = compare1_fall;
-        vars_ptr->d_uvw_cmd.v = compare2_rise;
-        vars_ptr->d_uvw_cmd_fall.v = compare2_fall;
-        ctrl_ptr->volt_mod.xyz_idx = THREE_BYTES_TO_WORD(0U, 2U, 1U);
-        ctrl_ptr->volt_mod.uvw_idx = THREE_BYTES_TO_WORD(0U, 2U, 1U);
-        break;
+        SVMPhaseShiftPWMDutyCalc(motor_ptr); 
     }
-}
+
+ }
 RAMFUNC_END
 
 /**
@@ -492,27 +609,15 @@ RAMFUNC_END
 RAMFUNC_BEGIN
 void CurrReconstPhaseShiftRunISR0(MOTOR_t *motor_ptr)
 {
-    CTRL_VARS_t *vars_ptr = motor_ptr->vars_ptr;
-    CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
-    PARAMS_t *params_ptr = motor_ptr->params_ptr;
-
-    float* d_uvw_cmd = STRUCT_TO_ARRAY(vars_ptr->d_uvw_cmd);
-    
-    if ((ctrl_ptr->volt_mod.svm.duty_first *0.5f) <= params_ptr->sys.analog.shunt.single_shunt.adc_d_min)
-    {   //0.5ta <= TMin, set second sample point to TMin
-       vars_ptr->d_samp[1] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 1U)]) + (params_ptr->sys.analog.shunt.single_shunt.adc_d_min) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
-    }
-    else
-    {   //0.5ta > TMin, set second point to 0.5ta
-       vars_ptr->d_samp[1] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 1U)]) + (ctrl_ptr->volt_mod.svm.duty_first *0.5f) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
-    }
-    if ((ctrl_ptr->volt_mod.svm.duty_second *0.5f) <= params_ptr->sys.analog.shunt.single_shunt.adc_d_min)
-    {   //0.5ta <= TMin, set second sample point to TMin
-       vars_ptr->d_samp[0] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 2U)]) + (params_ptr->sys.analog.shunt.single_shunt.adc_d_min) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
-    }
-    else
-    {   //0.5ta > TMin, set second point to 0.5ta
-       vars_ptr->d_samp[0] = (d_uvw_cmd[WORD_TO_BYTE(ctrl_ptr->volt_mod.xyz_idx, 2U)]) + (ctrl_ptr->volt_mod.svm.duty_second *0.5f) + params_ptr->sys.analog.shunt.single_shunt.adc_d_sh_delay;
+	 CTRL_t *ctrl_ptr = motor_ptr->ctrl_ptr;
+	    
+    if(ctrl_ptr->volt_mod.svm.low_noise_pwm  == true)	
+    {	
+        SVMLowNoisePWMCurrentTrigger(motor_ptr);
+    }  
+    else 
+    {
+        SVMPhaseShiftPWMCurrentTrigger(motor_ptr); 
     }
 }
 RAMFUNC_END
@@ -572,7 +677,7 @@ void VOLT_MOD_Init(MOTOR_t *motor_ptr)
     {
         VOLT_MOD_EnDisHybMod(motor_ptr, En);
     }
-    else if ((params_ptr->sys.analog.shunt.type == Single_Shunt) && (params_ptr->sys.analog.shunt.single_shunt.type == Phase_Shift))
+    else if ((params_ptr->sys.analog.shunt.type == Single_Shunt) && ((params_ptr->sys.analog.shunt.single_shunt.type == Phase_Shift)||(params_ptr->sys.analog.shunt.single_shunt.type  == Low_Noise_Phase_shift_PWM)))
     {
         ctrl_ptr->volt_mod.hm.status = Dis;
         NeutPointOrSpaceVectModISR0Wrap[motor_ptr->motor_instance] = SVMPhaseShiftRunISR0;
@@ -587,6 +692,7 @@ void VOLT_MOD_Init(MOTOR_t *motor_ptr)
     ctrl_ptr->volt_mod.mi_filt = 0.0f;
     ctrl_ptr->volt_mod.svm.duty_first_shift = 0.0f;
     ctrl_ptr->volt_mod.svm.duty_second_shift = 0.0f;
+    ctrl_ptr->volt_mod.svm.low_noise_pwm = false;
 }
 
 /** @brief Enable or disable single-shunt hybrid modulation at runtime.

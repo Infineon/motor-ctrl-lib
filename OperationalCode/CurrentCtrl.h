@@ -72,6 +72,13 @@ typedef struct
  * @param bw_red_coeff Bandwidth reduction coefficient
  */
 void CURRENT_CTRL_Init(MOTOR_t *motor_ptr, const float bw_red_coeff);
+
+/**
+ * @brief Set d-axis PI output limit
+ * @param motor_ptr Pointer to motor structure
+ * @param vd_lim_ratio Ratio of v_max.d to use as the d-axis clamp (e.g. params_ptr->ctrl.high_freq_inj.vd_lim_ratio)
+ */
+void CURRENT_CTRL_SetDAxisLimit(MOTOR_t *motor_ptr, const float vd_lim_ratio);
 #elif defined(CTRL_METHOD_TBC)
 /**
  * @brief Initialize current controller (TBC)

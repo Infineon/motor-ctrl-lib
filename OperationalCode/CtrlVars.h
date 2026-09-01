@@ -129,8 +129,14 @@ typedef struct
     float T_est;      /**< Estimated torque */
     float T_est_filt; /**< Estimated torque filtered */
 
+    float S_est;      /**< Estimated apparent electrical power [VA] */
+    float S_est_filt; /**< Estimated apparent electrical power, filtered [VA] */
+
     QD_t i_qd_r_fb;  /**< Current feedback in rotor frame */
     QD_t v_qd_r_cmd; /**< Voltage command in rotor frame */
+#if defined(CTRL_METHOD_RFO)
+    float vq_cmd_ext; /**< External Vq command [Vpk, unsigned] (Vq_Mode only) */
+#endif
 #if defined(CTRL_METHOD_SFO)
     QD_t i_qd_s_fb;  /**< Current feedback in stator flux frame (SFO) */
     QD_t v_qd_s_cmd; /**< Voltage command in stator flux frame (SFO) */
@@ -167,6 +173,9 @@ typedef struct
     float p_cmd_ext; /**< External position command (RFO) */
     float p_cmd_int; /**< Internal position command (RFO) */
 #endif
+
+    bool curr_off_check_enable; /**< Voltage offset check enable flag */
+    uint8_t curr_off_fault;     /**< Voltage offset flag for fault checking */
 } CTRL_VARS_t;
 
 extern CTRL_VARS_t vars[MOTOR_CTRL_NO_OF_MOTOR];

@@ -64,6 +64,7 @@ typedef struct MOTOR_str MOTOR_t;
 #include "StateMachine.h"
 #include "VoltCtrl.h"
 #include "Trq.h"
+#include "Power.h"
 #include "VoltMod.h"
 #include "Profiler.h"
 #include "AdapTrackLoop.h"

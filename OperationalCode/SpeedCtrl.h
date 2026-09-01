@@ -50,6 +50,8 @@
  */
 typedef struct
 {
+	bool en_ff; /**< Enable feed-forward flag */
+	
     float ff_inertia;  /**< Inertia feed-forward compensation */
     float ff_friction; /**< Friction feed-forward compensation */
     float ff_viscous;  /**< Viscous damping feed-forward compensation */

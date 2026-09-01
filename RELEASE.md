@@ -1,4 +1,4 @@
-# ModusToolbox&trade; Motor Control Library 3.2
+# ModusToolbox&trade; Motor Control Library 3.3
 
 Motor control library provides implementation of motor control algorithm to various control methods, control types and different motors. 
 
@@ -34,10 +34,20 @@ Below table provides details of the different control type, controlled entity, f
 | FOC in RFO*       | Position          | Encoder       | Rotor Pre-Alignment      |
 | TBC in BC         | Speed             | Hall Sensor   | N.A.                     |
 | TBC in TC         | Speed             | Hall Sensor   | N.A.                     |
+| FOC in RFO        | Voltage           | Sensorless    | Open-Loop Volt/Hz        |
+| FOC in RFO        | Speed             | Sensorless    | Alignment and current    |
 
 *Encoder interface feedback type is only supported for PSOCC3 device. 
 
 ### What Changed?
+Motor Control library : V3.3.0
+
+* Fault detection enhancements: rotor flux fault, Current amplifier voltage offset out-of-range fault, and rotor stall detection (RFO) added
+* New control mode Speed_Mode_FOC_Sensorless_Align_Curr_Startup: sensorless FOC speed control with pre-alignment and open-loop current ramp at startup
+* New control mode Vq_Mode_FOC_Sensorless_Volt_Startup: sensorless FOC Vq (voltage) control with open-loop voltage startup
+* Leg shunt ADC sample delay parameter added for configurable current-sense time
+* Single shunt current measurement  : Support Low-noise PWM based phase current measurement
+* Electrical power estimation added
 
 Motor Control library : V3.2.0
 

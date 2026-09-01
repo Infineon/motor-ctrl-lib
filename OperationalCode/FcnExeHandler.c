@@ -154,6 +154,9 @@ static void ResetModulesWrapper()
         for (int count = 0; count < MOTOR_CTRL_NO_OF_MOTOR; count++)
         {
             STATE_MACHINE_ResetAllModules(&motor[count]);
+            STATE_MACHINE_ResetVariable(&motor[count]);           // zeros all integrators
+            SM_RuntimeFaultEnDis(&motor[count], Dis);             // mirrors InitEntry
+            motor[count].sm_ptr->vars.fault.clr_try_cnt = 0U;     //  reset retry counter
             StopWatchInit(&motor[count].sm_ptr->vars.init.timer, motor[count].params_ptr->sys.analog.offset_null_time, motor[count].params_ptr->sys.samp.ts0);
             motor[count].sm_ptr->vars.init.offset_null_done = false;
         }

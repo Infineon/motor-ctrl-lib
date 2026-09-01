@@ -110,6 +110,7 @@ typedef struct
     float w_filt_elec;      /**< Filtered electrical speed */
     float w_filt_elec_sign; /**< Sign of filtered speed */
     PARK_t phase_comp;      /**< Phase compensation transform */
+    bool active;            /**< True after OBS_Reset() — observer is seeded and running */
 } OBS_t;
 
 extern OBS_t obs[MOTOR_CTRL_NO_OF_MOTOR];

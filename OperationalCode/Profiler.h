@@ -163,6 +163,26 @@ void PROFILER_Init(MOTOR_t *motor_ptr);
 void PROFILER_Entry(MOTOR_t *motor_ptr);
 
 /**
+ * @brief Post-finish cleanup called outside the critical section
+ *
+ * Zeroes voltage commands, reinitialises the profiler state via PROFILER_Init,
+ * and preserves the estimated output for later retrieval.
+ *
+ * @param motor_ptr Pointer to motor instance
+ */
+void PROFILER_FinishDeInit(MOTOR_t *motor_ptr);
+
+/**
+ * @brief Restore saved motor parameters after profiling is interrupted by a fault
+ *
+ * Restores motor.r, lq, ld, lam from profiler_ptr->out_saved, recalculates
+ * current controller gains, and reinitialises the current controller.
+ *
+ * @param motor_ptr Pointer to motor instance
+ */
+void PROFILER_RestoreParams(MOTOR_t *motor_ptr);
+
+/**
  * @brief Exit hook called when the profiler state is left
  *
  * Copies estimated parameters to the live parameter set (or restores saved

@@ -94,6 +94,10 @@ typedef enum
     Position_CL, /**< Closed-loop position control (RFO encoder) */
     Catch_Spin,  /**< Catch-spin: synchronize to a free-running motor */
 #endif
+#if defined(CTRL_METHOD_RFO)
+    Vq_OL_To_CL,    /**< Vq OL-to-CL: observer lock-in transition for Vq_Mode (Vq from pot, V/Hz still active) */
+    Vq_CL,          /**< Vq CL: direct Vq control (pot->Vq, observer->angle, Id PI->Vd) */
+#endif
     State_ID_Max /**< Sentinel: total number of states */
 } STATE_ID_t;
 

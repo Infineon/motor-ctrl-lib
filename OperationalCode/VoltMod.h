@@ -59,6 +59,7 @@ typedef struct
     float duty_second_shift; /**< Phase-shifted duty cycle for second active vector [%] */
     float duty_zero;         /**< Zero vector duty cycle [0.0-1.0] */
     bool five_segment;       /**< True for 5-segment, false for 7-segment modulation */
+    bool  low_noise_pwm;     /**< True for low noise PWM, false for regular phase shift */
 } SVM_t;
 
 /**
@@ -135,3 +136,5 @@ void VOLT_MOD_EnDisHybMod(MOTOR_t *motor_ptr, EN_DIS_t en);
  * @param motor_ptr Pointer to motor instance
  */
 void HybridModRunISR0(MOTOR_t *motor_ptr);
+void SVMLowNoisePWMDutyCalc(MOTOR_t *motor_ptr);
+void SVMLowNoisePWMCurrentTrigger(MOTOR_t *motor_ptr);

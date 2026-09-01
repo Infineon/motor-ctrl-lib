@@ -90,7 +90,23 @@ typedef union
                 uint32_t em_stop : 1;    /**< Emergency stop */
                 uint32_t encoder : 1;    /**< Encoder fault */
                 uint32_t phase_loss : 1; /**< Phase loss detected */
-                uint32_t reserved : 21;  /**< Reserved for future use */
+                uint32_t offset_oor : 1; /**< voltage offset out of range */
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+				uint32_t flux : 1;       /**< Rotor flux over/under fault (RFO/SFO only) */
+				#if defined(CTRL_METHOD_RFO)
+					uint32_t stall_detection : 1;    /**< Rotor stall detected (RFO only) */
+				#endif
+#endif
+				uint32_t profiler : 1;   /**< Profiler fault */
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+				#if defined(CTRL_METHOD_RFO)
+					uint32_t reserved : 17;
+				#else
+					uint32_t reserved : 18;  /**< Reserved for future use */
+				#endif
+#else
+               uint32_t reserved : 19;  /**< Reserved for future use */
+#endif
             };
             uint32_t reg; /**< Register access to all SW faults */
         } sw;             /**< Software fault bits and register access */
@@ -140,6 +156,9 @@ typedef struct
     float oc_thresh;      /**< Over-current threshold */
     TIMER_t vdc_ov_timer; /**< DC bus over-voltage debounce timer */
     TIMER_t vdc_uv_timer; /**< DC bus under-voltage debounce timer */
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    TIMER_t flux_fault_timer;  /**< Rotor flux fault debounce timer (RFO/SFO) */
+#endif
 } FAULT_VARS_t;
 
 /**
@@ -155,6 +174,25 @@ typedef struct
     bool enable;        /**< Enable phase loss detection */
 } FAULT_PHASE_LOSS_t;
 
+
+#if defined(CTRL_METHOD_RFO)
+/**
+ * @brief Rotor stall detection state (RFO only)
+ */
+typedef struct
+{
+    bool enable;                     /**< Enable stall detection (armed by SM_RuntimeFaultEnDis) */
+    bool configured;                 /**< True if app params are valid (see FAULT_PROTECT_Init); else never armed */
+    float ri;                        /**< Filtered R*|I| + L*d|I|/dt [V] */
+    float voltage_mag;                /**< Filtered applied voltage magnitude [V] */
+    float current_mag;                /**< Stator current magnitude |I| [A] */
+    float current_mag_prev;           /**< Previous |I| sample, used for dI/dt */
+    float filt_coeff;                 /**< Low-pass filter coefficient for ri/voltage_mag */
+    uint32_t threshold_time_count;    /**< Debounce time [ISR0 counts] to confirm stall/no-stall */
+    uint32_t no_stall_time_counter;    /**< Counts consecutive non-stall ISR0 periods */
+    uint32_t stall_time_counter;       /**< Counts consecutive stall-condition ISR0 periods */
+} FAULT_STALL_DETECTION_t;
+#endif
 /**
  * @brief Faults structure
  *
@@ -169,6 +207,13 @@ typedef struct
     FAULT_REACTION_t reaction;               /**< Current fault reaction */
     FAULT_VARS_t vars;                       /**< Fault detection variables */
     FAULT_PHASE_LOSS_t phase_loss;           /**< Phase loss detection state */
+#if defined(CTRL_METHOD_RFO) || defined(CTRL_METHOD_SFO)
+    bool flux_fault_enable;                  /**< Enable rotor flux fault detection (RFO/SFO); gated by state machine */
+    bool flux_configured;                    /**< True if app flux params are valid (see FAULT_PROTECT_Init); else never armed */
+#endif
+#if defined(CTRL_METHOD_RFO)
+	FAULT_STALL_DETECTION_t stall_detection;  /**< Rotor stall detection state (RFO only) */
+#endif
     bool react_mask_configured;              /**< True when react_mask has been set (init default or user override) */
 } FAULTS_t;
 
@@ -262,4 +307,13 @@ void FAULT_PROTECT_ClearFaults(MOTOR_t *motor_ptr);
  * @param motor_ptr Pointer to motor structure
  */
 void FAULT_PROTECT_RunTrqLimitCtrlISR1(MOTOR_t *motor_ptr);
+#endif
+
+#if defined(CTRL_METHOD_RFO)
+/**
+ * @brief Reset stall detection filters and debounce counters (RFO only)
+ * @param motor_ptr Pointer to motor structure
+ */
+void FAULT_PROTECT_StallDetectionReset(MOTOR_t *motor_ptr);
+bool FAULT_PROTECT_StallDetection_RunISR0(MOTOR_t *motor_ptr);
 #endif
